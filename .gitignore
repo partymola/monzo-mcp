@@ -3,8 +3,14 @@ config/*
 *.db
 *.db-journal
 *.db-wal
+*.db-shm
+*.db.*
+*.bak
+*.backup
+.env
 __pycache__/
 *.pyc
 .venv/
 dist/
+build/
 *.egg-info/
