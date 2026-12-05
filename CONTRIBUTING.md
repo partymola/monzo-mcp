@@ -29,6 +29,15 @@ ln -sf ../../scripts/check-no-data.sh .git/hooks/pre-commit
 
 Please install it before your first commit. It does not read file contents, so it cannot catch a secret pasted into code. On Windows, Git Bash copies rather than symlinks unless Developer Mode is on, and a copied hook keeps running whatever the script said when you installed it - re-copy it after any change to `scripts/check-no-data.sh`.
 
+CI runs the same script over each commit a pull request adds, once it is pushed. A commit that adds or changes a refused file fails the check even if a later commit removes, shrinks or moves the file. By then the file is public on GitHub, and rewriting the branch does not take it back: the old commit stays reachable by its SHA and in forks. So:
+
+1. If the file held a credential, revoke or rotate it first.
+2. Remove the file from every commit that adds or changes it, for example with `git rebase -i`. Mark each such commit `edit`. At each stop, run `git rm --cached <file>`, move the file out of the repository folder so a later commit that touches it cannot stop the rebase, then run `git commit --amend` and `git rebase --continue`. If the branch has merge commits, ask the maintainer first: `git rebase -i` drops them by default.
+3. Force-push the branch.
+4. If real data went up, tell the maintainer privately, as described under [Security](#security).
+
+If a refused file really belongs in the repo, say so in the pull request.
+
 ### Run the test suite
 
 ```bash

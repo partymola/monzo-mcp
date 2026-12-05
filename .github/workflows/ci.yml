@@ -38,3 +38,61 @@ jobs:
 
       - name: Run tests
         run: pytest tests/ -v
+
+  # The pre-commit hook guards only a clone that installed it.
+  data-guard:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      # Each commit is checked on its own, because a file deleted by a later
+      # commit is still in the pushed history. A pull request checks the
+      # commits it adds. A push to main checks the whole history, so a commit
+      # no run checked, such as one marked [skip ci], is still caught. A merge
+      # fails only if it fails against every parent, so merging main in does
+      # not re-check main.
+      - name: Check commits with scripts/check-no-data.sh
+        env:
+          BASE: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: |
+          if [ "$(git rev-parse --is-shallow-repository)" = true ]; then
+            echo "::error::Shallow clone, so the new commits cannot be listed"
+            exit 1
+          fi
+          if [ -n "$BASE" ] && ! git cat-file -e "$BASE^{commit}" 2>/dev/null; then
+            echo "::warning::Pull request base '$BASE' not found, so every commit up to $HEAD_SHA is checked"
+            BASE=
+          fi
+          commits="$RUNNER_TEMP/commits"
+          git rev-list --reverse "$HEAD_SHA" ${BASE:+"^$BASE"} > "$commits"
+          echo "Checking $(wc -l < "$commits") commit(s)"
+          failed=0
+          while read -r commit; do
+            git read-tree "$commit"
+            parents=$(git rev-parse "$commit^@")
+            passed=no
+            for parent in ${parents:-none}; do
+              if [ "$parent" = none ]; then
+                git symbolic-ref HEAD refs/heads/data-guard-no-parent
+              else
+                git update-ref --no-deref HEAD "$parent"
+              fi
+              if out=$(sh scripts/check-no-data.sh < /dev/null 2>&1); then
+                passed=yes
+                break
+              fi
+            done
+            if [ "$passed" = no ]; then
+              echo "::error::Commit $commit adds or changes a file the data guard refuses. CONTRIBUTING.md says what to do, under 'Install the pre-commit hook'."
+              printf '%s\n' "$out"
+              failed=1
+            fi
+          done < "$commits"
+          exit "$failed"
