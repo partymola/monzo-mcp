@@ -7,9 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.13.1] - 2026-12-07
+
+A small release: the container image moves to a newer Python, and a client can now see which version of the server it is talking to.
+
 ### Fixed
 
 - When a client connects, the server now tells it which version it is.
+
+### Packaging
+
+- The container image is built on Python 3.15.2, up from 3.15.0.
+- For contributors: CI now runs the pre-commit hook's data check on pull requests to `main` and on every push to `main`.
 
 ## [0.13.0] - 2026-11-06
 
@@ -205,7 +214,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Transaction search across merchant name, description, and notes.
 - Pre-commit hook (`scripts/check-no-data.sh`) blocking commit of databases, tokens, and other secrets.
 
-[Unreleased]: https://github.com/partymola/monzo-mcp/compare/v0.13.0...HEAD
+[Unreleased]: https://github.com/partymola/monzo-mcp/compare/v0.13.1...HEAD
+[0.13.1]: https://github.com/partymola/monzo-mcp/compare/v0.13.0...v0.13.1
 [0.13.0]: https://github.com/partymola/monzo-mcp/compare/v0.12.0...v0.13.0
 [0.12.0]: https://github.com/partymola/monzo-mcp/compare/v0.11.1...v0.12.0
 [0.11.1]: https://github.com/partymola/monzo-mcp/compare/v0.11.0...v0.11.1
