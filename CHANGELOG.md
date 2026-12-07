@@ -5,19 +5,17 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
-
 ## [0.13.1] - 2026-12-07
 
 A small release: the container image moves to a newer Python, and a client can now see which version of the server it is talking to.
 
 ### Fixed
 
-- When a client connects, the server now tells it which version it is.
+- The server reports its version when a client connects. It sent an empty version before.
 
 ### Packaging
 
-- The container image is built on Python 3.15.2, up from 3.15.0.
+- The container image is built on Python 3.15.2 instead of 3.15.0.
 - For contributors: CI now runs the pre-commit hook's data check on pull requests to `main` and on every push to `main`.
 
 ## [0.13.0] - 2026-11-06
