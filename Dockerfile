@@ -3,7 +3,7 @@
 # a version one already exists for - and a closed one still counts. The 3 Aug
 # `3.13-slim -> 3.14-slim` pull request was closed here, so every later rebuild
 # of `3.14-slim` collided with it and went unoffered for seven weeks.
-FROM python:3.15.2-slim@sha256:65a65fc7b30b06cb6df4930fd4650697cb23f4c2698ab81fc87e4b031bc36928
+FROM python:3.15.2-slim@sha256:08a4c22c92b79ec821a7ad49768480039ee5b7accac3955228e75366e30abc8e
 
 WORKDIR /app
 
