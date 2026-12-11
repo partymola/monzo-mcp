@@ -1,0 +1,47 @@
+name: Retry jobs that never got a runner
+
+on:
+  workflow_run:
+    workflows: [CI]
+    types: [completed]
+    branches: [main]
+
+permissions:
+  actions: write
+
+jobs:
+  retry:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      # GitHub sometimes gives up finding a hosted runner, most often for
+      # macOS, and cancels the job before it runs a single step. Rerun only
+      # when every job that did not pass is like that, and only before the
+      # run's third attempt. It waits briefly first, and does nothing if the
+      # run was re-run meanwhile.
+      - name: Rerun jobs that never started
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          RUN_ID: ${{ github.event.workflow_run.id }}
+          ATTEMPT: ${{ github.event.workflow_run.run_attempt }}
+          CONCLUSION: ${{ github.event.workflow_run.conclusion }}
+        run: |
+          if [ "$CONCLUSION" != failure ] || [ "$ATTEMPT" -ge 3 ]; then
+            exit 0
+          fi
+          jobs="$RUNNER_TEMP/jobs.json"
+          gh api "repos/$REPO/actions/runs/$RUN_ID/attempts/$ATTEMPT/jobs?per_page=100" > "$jobs"
+          not_passed=$(jq '[.jobs[] | select(.conclusion != "success" and .conclusion != "skipped")] | length' "$jobs")
+          never_started=$(jq '[.jobs[] | select(.conclusion != "success" and .conclusion != "skipped" and (.steps | length) == 0)] | length' "$jobs")
+          if [ "$not_passed" -eq 0 ] || [ "$not_passed" -ne "$never_started" ]; then
+            exit 0
+          fi
+          echo "$never_started job(s) never got a runner; rerunning in 2 minutes"
+          sleep 120
+          now=$(gh api "repos/$REPO/actions/runs/$RUN_ID" --jq '"\(.run_attempt) \(.status)"')
+          if [ "$now" != "$ATTEMPT completed" ]; then
+            echo "The run was re-run meanwhile ($now)"
+            exit 0
+          fi
+          gh run rerun "$RUN_ID" --repo "$REPO" --failed
