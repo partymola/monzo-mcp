@@ -33,7 +33,7 @@ Unlike other Monzo MCP implementations that use raw bearer tokens (which expire 
 
 ## Prerequisites
 
-- Python 3.13+ (tested on 3.13, 3.14 and 3.15, on Linux, macOS and Windows, in CI)
+- Python 3.13+ (tested in CI on 3.13, 3.14 and 3.15 on Linux and Windows, and on 3.15 on macOS)
 - [uv](https://docs.astral.sh/uv/) (recommended) or pip
 - A Monzo account with an OAuth client registered at [developers.monzo.com](https://developers.monzo.com)
 
