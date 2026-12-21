@@ -8,7 +8,6 @@ import os
 import pathlib
 import sys
 import tempfile
-import threading
 import unittest
 from unittest.mock import patch
 
@@ -229,32 +228,30 @@ class TestTheTokenFileIsReplacedInOneStep(unittest.TestCase):
         self.assertGreater(self.path.stat().st_size, 0)
 
     @unittest.skipUnless(sys.platform == "win32", "the sharing rule being retried is Windows'")
-    def test_a_save_waits_out_a_reader_holding_the_file_open(self):
+    def test_a_save_retries_past_a_reader_holding_the_file_open(self):
         """The real refusal, not a stand-in for it: a reader holds the file
-        while the save runs, and lets go within the retries."""
+        until the first replace is refused, then lets go."""
         refused = []
         real_replace = os.replace
+        self.path.write_text('{"refresh_token": "old"}')
+        reader = open(self.path)
 
         def watch(src, dst):
             try:
                 return real_replace(src, dst)
             except PermissionError:
                 refused.append(src)
+                reader.close()
                 raise
 
-        self.path.write_text('{"refresh_token": "old"}')
-        reader = open(self.path)
-        timer = threading.Timer(0.1, reader.close)
-        timer.start()
         try:
             with patch.object(auth.os, "replace", watch):
                 auth._save_json(self.path, {"refresh_token": "new"})
         finally:
-            timer.join()
             reader.close()
         self.assertEqual(json.loads(self.path.read_text()), {"refresh_token": "new"})
         # Without a refusal this proves nothing about the retry.
-        self.assertTrue(refused, "Windows replaced a file another process had open")
+        self.assertTrue(refused, "Windows replaced a file a reader had open")
 
     def test_windows_retries_a_replace_another_reader_is_blocking(self):
         """Windows refuses to replace a file another process has open, and a
