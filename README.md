@@ -162,7 +162,7 @@ To backfill a specific range, pass `since` to `monzo_sync` - an ISO date (`2026-
 
 A `gap` in the result marks days the cache never read, for example after months without a sync. Transactions from those days may be missing. To fill it, run `monzo-mcp auth` and call `monzo_sync` within the SCA window.
 
-Every sync reads the last 89 days again. A pending payment that settles for a different amount is corrected then. Older cached transactions change only when a sync inside the SCA window reaches them. The same goes for fields added in newer versions, such as payee details on bank transfers.
+A sync with no `since` reads at least the last 89 days again. A pending payment that settles for a different amount is corrected then. Older cached transactions change only when a sync inside the SCA window reaches them. The same goes for fields added in newer versions, such as payee details on bank transfers.
 
 ## Security
 

@@ -5,6 +5,56 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+Your spending totals may go down after this update: money you move into a pot is no longer counted as spent. Synced transactions also stay closer to what Monzo shows, and answers now say when something may be missing. Many of the sync changes smooth out cases you may never have met.
+
+### When you ask about your spending
+
+- **Totals closer to what you really spent**
+  - Money moved to and from your pots is left out of every total. It is listed on its own as `pot_transfers`: `in` is money put into pots, `out` is money taken back out.
+  - Refunds from shops are listed as `refunds`, in the month they arrive. They are not taken off your spending.
+- **A fairer comparison with last month**
+  - This month so far is compared with the same days of last month. It was compared with the whole of last month, so spending looked low until the month was nearly over.
+  - `previous_through` gives the last day compared. Months and days follow UTC, as Monzo's transaction times do.
+- **Easier categories**
+  - Capital letters do not matter: `Groceries` finds `groceries`. `(uncategorised)` finds transactions with no category.
+  - A category you have never used gets a list of the ones you have, instead of a total of zero.
+  - A month with no spending has the same details as any other, the comparison with last month included.
+
+### When you look up transactions
+
+- **Answers that say how complete they are**
+  - `last_sync` shows when your transactions were last synced and how that went. Spending answers have it too.
+  - A `warning` appears if the last sync did not work, or if you ask about dates before your synced history is complete.
+  - `total_matches` counts everything that matched, so you can tell when there is more than the list shows.
+  - A `limit` below 1 is refused.
+
+### When your accounts sync
+
+- **Recent transactions kept up to date**
+  - An amount that changes after a payment first appears is now corrected. Before, the first amount stayed. A sync looks back over at least the last 89 days, unless you give it a later `since`.
+  - An account you have not used for three months goes on syncing without a new sign-in.
+- **Fewer missing days**
+  - A `since` later than your last sync starts from that sync, so the days between are read too.
+  - A `since` older than Monzo allows brings back as much history as it offers. Beyond 90 days that still needs the few minutes after you approve access in the app.
+  - `since_used` tells you when a sync started from another date than the one you gave. `gap` shows a stretch of days that were not read.
+- **Smoother syncing**
+  - Syncing one account leaves the other's daily sync in place.
+  - Questions asked at the same moment share one sync.
+  - A sync that stops part-way is better at not counting a card payment twice.
+
+### After you update
+
+- Your synced transactions are kept, and the first sync brings the recent ones up to date.
+- On Linux and macOS, a newly created `monzo.db` can be read only by you. An existing one keeps its permissions, and the README has the command to change them.
+
+### For developers
+
+- `monzo_sync` falls back to 89 days instead of 90, and `transactions_upserted` includes transactions read again.
+- `monzo_spending` with `detail` returns `count` for an empty month too.
+- The database gains a `coverage` table and a `sync_log.account_type` column, added when it is first opened.
+
 ## [0.13.1] - 2026-12-07
 
 A small release: the container image moves to a newer Python, and a client can now see which version of the server it is talking to.
