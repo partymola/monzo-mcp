@@ -1,6 +1,7 @@
 """Transaction sync, listing, and search tools."""
 
 import logging
+import threading
 from datetime import datetime, timedelta, timezone
 
 import anyio
@@ -437,25 +438,29 @@ def cache_status(db, account_type: str | None, start: str | None) -> dict:
     return status
 
 
+_auto_sync_lock = threading.Lock()
+
+
 def auto_sync_if_stale() -> None:
-    """Run a sync if the cache has not been synced today.
+    """Run a sync if the cache has not been synced today, or wait for one that is running.
 
     Silently swallows all errors.
     """
-    try:
-        conn = get_db()
+    with _auto_sync_lock:
         try:
-            last_attempt = get_last_sync_attempt(conn)
-        finally:
-            conn.close()
-        # Both sides UTC. log_sync stores a UTC timestamp, so comparing it
-        # against a local date leaves a window each night where the row just
-        # written is dated behind today and the throttle never fires.
-        today = datetime.now(timezone.utc).date().isoformat()
-        if last_attempt is None or last_attempt[:10] < today:
-            run_sync()
-    except Exception:
-        pass
+            conn = get_db()
+            try:
+                last_attempt = get_last_sync_attempt(conn)
+            finally:
+                conn.close()
+            # Both sides UTC. log_sync stores a UTC timestamp, so comparing it
+            # against a local date leaves a window each night where the row just
+            # written is dated behind today and the throttle never fires.
+            today = datetime.now(timezone.utc).date().isoformat()
+            if last_attempt is None or last_attempt[:10] < today:
+                run_sync()
+        except Exception:
+            pass
 
 
 @mcp.tool(structured_output=False)

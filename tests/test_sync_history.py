@@ -6,8 +6,10 @@ clock the test moves.
 """
 
 import asyncio
+import contextlib
 import json
 import sqlite3
+import threading
 from datetime import datetime, timedelta, timezone
 from urllib.parse import parse_qs, urlparse
 
@@ -612,6 +614,32 @@ class TestAnAbortedRunLeavesNoDuplicates:
         monzo.transactions["acc_p"] = []
         assert call("monzo_sync")["duplicates_removed"] == 1
         assert cached_ids() == {"tx_twin"}
+
+
+def test_calls_made_together_share_one_automatic_sync(monzo):
+    monzo.add("one", 5)
+    both_syncing = threading.Barrier(2)
+    lookups, answers = [], []
+
+    def wait_for_a_second_sync(path):
+        if path == "/accounts":
+            lookups.append(path)
+            with contextlib.suppress(threading.BrokenBarrierError):
+                both_syncing.wait(timeout=0.3)
+
+    def first_call_of_the_day():
+        transaction_tools.auto_sync_if_stale()
+        answers.append(cached_ids())
+
+    monzo.fail = wait_for_a_second_sync
+    threads = [threading.Thread(target=first_call_of_the_day) for _ in range(2)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+    assert len(lookups) == 1
+    # The call that did not sync waited for the one that did.
+    assert answers == [{"tx_one"}, {"tx_one"}]
 
 
 class TestASyncLimitedToOneAccount:
