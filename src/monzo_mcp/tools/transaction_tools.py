@@ -63,6 +63,25 @@ def _coerce_since(value: str) -> str:
     return dt.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
+def _commit_without_duplicate_holds(db) -> set[str]:
+    """Commit, first removing each pending row whose settled twin is cached. Returns their ids."""
+    holds = db.execute("""
+        SELECT DISTINCT a.id
+        FROM monzo_transactions a
+        JOIN monzo_transactions b ON a.amount = b.amount
+            AND a.merchant_name = b.merchant_name
+            AND a.account_type = b.account_type
+            AND a.id != b.id
+            AND ABS(JULIANDAY(a.created) - JULIANDAY(b.created)) < 0.01
+        WHERE a.merchant_name IS NOT NULL
+        AND (a.settled = '' OR a.settled IS NULL)
+        AND b.settled != ''
+    """).fetchall()
+    db.executemany("DELETE FROM monzo_transactions WHERE id = ?", [(row[0],) for row in holds])
+    db.commit()
+    return {row[0] for row in holds}
+
+
 def run_sync(account_type: str | None = None, since: str | None = None) -> dict:
     """Sync transactions, balances, and pots from the Monzo API into the local cache.
 
@@ -112,6 +131,7 @@ def run_sync(account_type: str | None = None, since: str | None = None) -> dict:
         for acct in accounts:
             if acct.get("type") == "uk_rewards":
                 db.execute("DELETE FROM monzo_transactions WHERE account_id = ?", (acct["id"],))
+        removed = _commit_without_duplicate_holds(db)
 
         for acct in accounts:
             if acct.get("closed"):
@@ -256,7 +276,7 @@ def run_sync(account_type: str | None = None, since: str | None = None) -> dict:
                     )
                     added += 1
 
-                db.commit()
+                removed |= _commit_without_duplicate_holds(db)
                 page += 1
                 since = txns[-1]["id"]
 
@@ -273,29 +293,11 @@ def run_sync(account_type: str | None = None, since: str | None = None) -> dict:
             accounts_synced += 1
             sync_details.append(detail)
 
-        # Auth-hold deduplication
-        dupes = db.execute("""
-            DELETE FROM monzo_transactions WHERE id IN (
-                SELECT a.id
-                FROM monzo_transactions a
-                JOIN monzo_transactions b ON a.amount = b.amount
-                    AND a.merchant_name = b.merchant_name
-                    AND a.account_type = b.account_type
-                    AND a.id != b.id
-                    AND ABS(JULIANDAY(a.created) - JULIANDAY(b.created)) < 0.01
-                WHERE a.merchant_name IS NOT NULL
-                AND (a.settled = '' OR a.settled IS NULL)
-                AND b.settled != ''
-            )
-        """).rowcount
-        if dupes:
-            db.commit()
-
         # An SCA refusal is deliberately not a failure: only the user
         # approving in the Monzo app changes the outcome.
         failed = [d for d in sync_details if d.get("transactions_error")]
         status = "error" if failed else "ok"
-        notes = f"accounts={accounts_synced}, dupes_removed={dupes}"
+        notes = f"accounts={accounts_synced}, dupes_removed={len(removed)}"
         if any(d.get("sca_note") == SCA_REQUIRED_NOTE for d in sync_details):
             notes += f", {SCA_REQUIRED_MARK}"
         log_sync(db, status, total_added, notes, account_type)
@@ -303,7 +305,7 @@ def run_sync(account_type: str | None = None, since: str | None = None) -> dict:
         return {
             "accounts_synced": accounts_synced,
             "transactions_upserted": total_added,
-            "duplicates_removed": dupes,
+            "duplicates_removed": len(removed),
             "details": sync_details,
         }
     except Exception as e:
@@ -312,6 +314,8 @@ def run_sync(account_type: str | None = None, since: str | None = None) -> dict:
         # that caused it.
         status = "auth_error" if isinstance(e, MonzoAuthError) else "error"
         try:
+            # log_sync commits, which would keep part of a page it could not store.
+            db.rollback()
             log_sync(db, status, 0, f"unexpected {type(e).__name__}", account_type)
         except Exception:
             logger.error("Could not record a failed sync")

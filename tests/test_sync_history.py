@@ -115,6 +115,47 @@ def cached_ids():
     return {row[0] for row in query("SELECT id FROM monzo_transactions")}
 
 
+class TestAnAbortedRunLeavesNoDuplicates:
+    """A hold and its settled twin count the same purchase twice."""
+
+    def _hold_and_twin(self, monzo):
+        shop = {"merchant": {"name": "Coffee Shop"}}
+        monzo.add("hold", 40, settled="", **shop)
+        monzo.add("twin", 40, **shop)
+
+    def test_a_later_account_failing(self, monzo):
+        monzo.accounts.append(dict(JOINT))
+        self._hold_and_twin(monzo)
+        monzo.fail = lambda path: MonzoAuthError("no") if "account_id=acc_j" in path else None
+        monzo.refuse_after = 400
+        with pytest.raises(Exception, match="no"):
+            call("monzo_sync")
+        assert cached_ids() == {"tx_twin"}
+
+    def test_a_page_that_cannot_be_stored_is_not_kept_in_part(self, monzo):
+        monzo.refuse_after = 400
+        self._hold_and_twin(monzo)
+        del monzo.add("broken", 1)["amount"]
+        with pytest.raises(Exception, match="monzo_sync"):
+            call("monzo_sync")
+        assert cached_ids() == set()
+        assert query("SELECT status FROM sync_log") == [("error",)]
+
+    def test_duplicates_an_earlier_version_left_go_with_no_page_to_store(self, monzo):
+        self._hold_and_twin(monzo)
+        monzo.refuse_after = 400
+        call("monzo_sync")
+        query(
+            """INSERT INTO monzo_transactions
+               (id, account_type, created, amount, merchant_name, settled)
+               SELECT 'tx_left', account_type, created, amount, merchant_name, ''
+               FROM monzo_transactions"""
+        )
+        monzo.transactions["acc_p"] = []
+        assert call("monzo_sync")["duplicates_removed"] == 1
+        assert cached_ids() == {"tx_twin"}
+
+
 class TestASyncLimitedToOneAccount:
     def test_the_other_account_still_gets_its_automatic_sync(self, monzo):
         monzo.accounts.append(dict(JOINT))
