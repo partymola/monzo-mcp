@@ -33,6 +33,8 @@ Unlike other Monzo MCP implementations that use raw bearer tokens (which expire 
 
 The three cache-reading tools say when the cache was last synced, under `last_sync`. They add a `warning` when transactions may be missing. That happens when the last sync failed, or when you ask about dates before the cached history is complete.
 
+`monzo_spending` leaves out money moved to and from your pots, and reports it under `pot_transfers`. Refunds from merchants are listed under `refunds` for the month they arrive. They are not taken off the spending totals.
+
 ## Prerequisites
 
 - Python 3.13+ (tested in CI on 3.13, 3.14 and 3.15 on Linux and Windows, and on 3.15 on Intel macOS)

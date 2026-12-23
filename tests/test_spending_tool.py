@@ -353,11 +353,10 @@ class TestSpendingTool(unittest.TestCase):
         self.assertNotIn("vs_previous", result)
 
     def test_detail_mode_empty(self):
-        # Detail mode with no matching rows: empty list, zero total, no count key.
         result = run_spending(make_db(), month="2026-05", detail=True)
         self.assertEqual(result["transactions"], [])
         self.assertEqual(result["total"], 0)
-        self.assertNotIn("count", result)
+        self.assertEqual(result["count"], 0)
 
     def test_top_merchants_limited_to_15(self):
         # 16 distinct merchants -> only the 15 biggest spenders are returned.
@@ -406,6 +405,107 @@ class TestSpendingTool(unittest.TestCase):
             result = json.loads(asyncio.run(analysis_tools.monzo_spending(month="2026-02")))
         self.assertIn("error", result)
         db_factory.assert_not_called()
+
+
+def _db_of(*rows):
+    """A cache of (created, pence, fields), personal groceries unless `fields` says otherwise."""
+    db = make_db([])
+    for i, (created, amount, fields) in enumerate(rows):
+        row = {
+            "id": f"r{i}",
+            "account_type": "personal",
+            "created": f"{created}T10:00:00.000Z",
+            "amount": amount,
+            "description": "ACME GROCERS",
+            "merchant_name": None,
+            "category": "groceries",
+            **fields,
+        }
+        db.execute(
+            f"INSERT INTO monzo_transactions ({', '.join(row)}) "
+            f"VALUES ({', '.join('?' * len(row))})",
+            list(row.values()),
+        )
+    db.commit()
+    return db
+
+
+POT = {"description": "pot_0000FictionalPot", "category": "savings"}
+SHOP = {"merchant_name": "Shoe Shop", "category": "shopping"}
+
+
+class TestPotTransfersAndRefundsAreNotSpending(unittest.TestCase):
+    def _month(self):
+        return _db_of(
+            ("2026-02-03", -50000, POT),
+            ("2026-02-04", 20000, POT),
+            ("2026-02-05", -7000, {**POT, "account_type": "joint"}),
+            ("2026-02-06", -12000, SHOP),
+            ("2026-02-07", 9000, SHOP),
+            ("2026-02-08", 1000, SHOP),
+            ("2026-02-09", -3000, {}),
+            ("2026-02-10", 250000, {"description": "Top-up", "category": "general"}),
+        )
+
+    def test_the_summary_leaves_pot_moves_out_and_reports_them(self):
+        result = run_spending(self._month(), month="2026-02")
+        self.assertEqual(result["grand_total"], 150.0)
+        self.assertEqual({c["category"] for c in result["categories"]}, {"shopping", "groceries"})
+        self.assertEqual(
+            result["top_merchants"], [{"merchant": "Shoe Shop", "count": 1, "total": 120.0}]
+        )
+        self.assertEqual(result["pot_transfers"], {"in": 570.0, "out": 200.0})
+        self.assertEqual(result["refunds"], {"count": 2, "total": 100.0})
+
+    def test_detail_mode_does_the_same(self):
+        result = run_spending(self._month(), month="2026-02", detail=True)
+        self.assertEqual(result["total"], -150.0)
+        self.assertEqual(result["count"], 2)
+        self.assertEqual(result["pot_transfers"], {"in": 570.0, "out": 200.0})
+        self.assertEqual(result["refunds"], {"count": 2, "total": 100.0})
+
+    def test_they_follow_the_account_and_category_filters(self):
+        for detail in (False, True):
+            with self.subTest(detail=detail):
+                joint = run_spending(
+                    self._month(), month="2026-02", account_type="joint", detail=detail
+                )
+                self.assertEqual(joint["pot_transfers"], {"in": 70.0, "out": 0.0})
+                self.assertEqual(joint["refunds"], {"count": 0, "total": 0.0})
+                shopping = run_spending(
+                    self._month(), month="2026-02", category="shopping", detail=detail
+                )
+                self.assertEqual(shopping["pot_transfers"], {"in": 0.0, "out": 0.0})
+                self.assertEqual(shopping["refunds"], {"count": 2, "total": 100.0})
+
+    def test_a_month_with_no_spending_still_reports_them(self):
+        db_rows = (("2026-03-03", -50000, POT), ("2026-03-04", 9000, SHOP))
+        for detail in (False, True):
+            with self.subTest(detail=detail):
+                result = run_spending(_db_of(*db_rows), month="2026-03", detail=detail)
+                self.assertEqual(result["total" if detail else "grand_total"], 0)
+                self.assertEqual(result["pot_transfers"], {"in": 500.0, "out": 0.0})
+                self.assertEqual(result["refunds"], {"count": 1, "total": 90.0})
+
+    def test_only_a_pot_id_with_no_merchant_or_payee_is_a_pot_move(self):
+        # In LIKE, `_` matches any character, so 'pot_%' takes the first two.
+        for fields in (
+            {"description": "potatoes"},
+            {"description": "POT_LUCK CAFE"},
+            {"description": "pot_luck", "merchant_name": "Pot Luck Cafe"},
+            {"description": "pot_luck supper", "counterparty_name": "Jane Doe"},
+            {"description": None},
+        ):
+            with self.subTest(fields=fields):
+                result = run_spending(_db_of(("2026-02-03", -1000, fields)), month="2026-02")
+                self.assertEqual(result["grand_total"], 10.0)
+                self.assertEqual(result["pot_transfers"], {"in": 0.0, "out": 0.0})
+
+    def test_the_previous_month_leaves_pot_moves_out_too(self):
+        db = _db_of(
+            ("2026-01-03", -50000, POT), ("2026-01-04", -1000, {}), ("2026-02-04", -1000, {})
+        )
+        self.assertEqual(run_spending(db)["vs_previous"]["change"], 0.0)
 
 
 class TestAccountEcho(unittest.TestCase):

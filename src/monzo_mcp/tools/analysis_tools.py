@@ -9,6 +9,15 @@ from ..helpers import AccountType, format_response, parse_month, pence_to_pounds
 from ..mcp_instance import mcp
 from .transaction_tools import auto_sync_if_stale, cache_status, no_transactions_error
 
+# Monzo describes a move to or from a pot by the pot's id. GLOB, because in
+# LIKE the `_` matches any character. COALESCE, because one NULL would make the
+# negation below NULL and drop the row from spending.
+_POT_MOVE = (
+    "(COALESCE(description, '') GLOB 'pot_*' AND COALESCE(merchant_name, '') = '' "
+    "AND COALESCE(counterparty_name, '') = '')"
+)
+_SPENT = f"amount < 0 AND NOT {_POT_MOVE}"
+
 
 @mcp.tool(structured_output=False)
 @require_auth
@@ -21,6 +30,12 @@ async def monzo_spending(
     """Analyse spending from cached Monzo transactions.
 
     Auto-syncs if the cache is stale (last sync before today).
+
+    Spending is money out, less moves to and from pots. Those are in
+    `pot_transfers`: `in` is money put into pots, `out` is money taken back out.
+    `refunds` is money received from merchants. It is counted in the month it
+    arrives and is not taken off any total. Both follow the same filters as the
+    spending.
 
     Every result carries `account_type`, echoing the filter applied and null
     when unfiltered, so a zero total says which account it measured. `last_sync`
@@ -45,121 +60,99 @@ async def monzo_spending(
                 return format_response(no_transactions_error(db))
 
             target_month = month or date.today().strftime("%Y-%m")
-            status = cache_status(db, account_type, f"{target_month}-01")
 
-            conditions = ["amount < 0", "created LIKE ?"]
-            params = [f"{target_month}%"]
-
+            conditions = ["created LIKE ?"]
+            filters = []
             if category:
                 conditions.append("category = ?")
-                params.append(category)
+                filters.append(category)
             if account_type:
                 conditions.append("account_type = ?")
-                params.append(account_type)
-
+                filters.append(account_type)
+            # The month is the first parameter, so another month can take its place.
             where = " AND ".join(conditions)
+            params = [f"{target_month}%", *filters]
+
+            pot_in, pot_out, refund_count, refund_total = db.execute(
+                f"""SELECT COALESCE(SUM(CASE WHEN amount < 0 AND {_POT_MOVE} THEN -amount END), 0),
+                           COALESCE(SUM(CASE WHEN amount > 0 AND {_POT_MOVE} THEN amount END), 0),
+                           COUNT(CASE WHEN amount > 0 AND merchant_name != '' THEN 1 END),
+                           COALESCE(SUM(CASE WHEN amount > 0 AND merchant_name != ''
+                                             THEN amount END), 0)
+                    FROM monzo_transactions WHERE {where}""",
+                params,
+            ).fetchone()
+            common = {
+                "pot_transfers": {"in": pence_to_pounds(pot_in), "out": pence_to_pounds(pot_out)},
+                "refunds": {"count": refund_count, "total": pence_to_pounds(refund_total)},
+                **cache_status(db, account_type, f"{target_month}-01"),
+            }
 
             if detail:
                 rows = db.execute(
                     f"""SELECT created, amount, description, merchant_name, category, account_type
-                        FROM monzo_transactions WHERE {where}
+                        FROM monzo_transactions WHERE {where} AND {_SPENT}
                         ORDER BY created ASC, amount ASC""",
                     params,
                 ).fetchall()
-
-                if not rows:
-                    return format_response(
-                        {
-                            "month": target_month,
-                            "account_type": account_type,
-                            "transactions": [],
-                            "total": 0,
-                            **status,
-                        }
-                    )
-
-                transactions = []
-                total = 0
-                for r in rows:
-                    amt = pence_to_pounds(r["amount"])
-                    total += amt
-                    transactions.append(
-                        {
-                            "date": r["created"][:10],
-                            "amount": amt,
-                            "description": r["description"],
-                            "merchant": r["merchant_name"],
-                            "category": r["category"],
-                            "account_type": r["account_type"],
-                        }
-                    )
-
                 return format_response(
                     {
                         "month": target_month,
                         "account_type": account_type,
-                        "transactions": transactions,
-                        "count": len(transactions),
-                        "total": round(total, 2),
-                        **status,
+                        "transactions": [
+                            {
+                                "date": r["created"][:10],
+                                "amount": pence_to_pounds(r["amount"]),
+                                "description": r["description"],
+                                "merchant": r["merchant_name"],
+                                "category": r["category"],
+                                "account_type": r["account_type"],
+                            }
+                            for r in rows
+                        ],
+                        "count": len(rows),
+                        "total": pence_to_pounds(sum(r["amount"] for r in rows)),
+                        **common,
                     }
                 )
 
             rows = db.execute(
                 f"""SELECT category, COUNT(*) as cnt, SUM(amount) as total
-                    FROM monzo_transactions WHERE {where}
+                    FROM monzo_transactions WHERE {where} AND {_SPENT}
                     GROUP BY category ORDER BY total ASC""",
                 params,
             ).fetchall()
-
-            if not rows:
-                return format_response(
-                    {
-                        "month": target_month,
-                        "account_type": account_type,
-                        "categories": [],
-                        "grand_total": 0,
-                        **status,
-                    }
-                )
-
-            categories = []
-            grand_total = 0
-            for row in rows:
-                total = abs(pence_to_pounds(row["total"]))
-                grand_total += total
-                categories.append(
-                    {
-                        "category": row["category"] or "(uncategorised)",
-                        "count": row["cnt"],
-                        "total": round(total, 2),
-                    }
-                )
+            grand_total = abs(pence_to_pounds(sum(r["total"] for r in rows)))
 
             merchants = db.execute(
                 f"""SELECT merchant_name, COUNT(*) as cnt, SUM(amount) as total
-                    FROM monzo_transactions WHERE {where} AND merchant_name IS NOT NULL
+                    FROM monzo_transactions
+                    WHERE {where} AND {_SPENT} AND merchant_name IS NOT NULL
                     GROUP BY merchant_name ORDER BY total ASC LIMIT 15""",
                 params,
             ).fetchall()
 
-            top_merchants = []
-            for m in merchants:
-                top_merchants.append(
-                    {
-                        "merchant": m["merchant_name"],
-                        "count": m["cnt"],
-                        "total": round(abs(pence_to_pounds(m["total"])), 2),
-                    }
-                )
-
             result = {
                 "month": target_month,
                 "account_type": account_type,
-                "categories": categories,
-                "grand_total": round(grand_total, 2),
-                "top_merchants": top_merchants,
-                **status,
+                "categories": [
+                    {
+                        "category": r["category"] or "(uncategorised)",
+                        "count": r["cnt"],
+                        "total": abs(pence_to_pounds(r["total"])),
+                    }
+                    for r in rows
+                ],
+                "grand_total": grand_total,
+                "top_merchants": [
+                    {
+                        "merchant": m["merchant_name"],
+                        "count": m["cnt"],
+                        "total": abs(pence_to_pounds(m["total"])),
+                    }
+                    for m in merchants
+                ],
+                **common,
             }
 
             if not month:
@@ -167,30 +160,19 @@ async def monzo_spending(
                 # The same category and account filters as the month above it.
                 # Comparing a filtered month against an unfiltered one reports
                 # the difference between two different questions as a change.
-                prev_conditions = ["amount < 0", "created LIKE ?"]
-                prev_params = [f"{prev_month}%"]
-                if category:
-                    prev_conditions.append("category = ?")
-                    prev_params.append(category)
-                if account_type:
-                    prev_conditions.append("account_type = ?")
-                    prev_params.append(account_type)
-
-                prev_total_row = db.execute(
-                    "SELECT SUM(amount) FROM monzo_transactions "
-                    f"WHERE {' AND '.join(prev_conditions)}",
-                    prev_params,
+                prev_total = db.execute(
+                    f"SELECT SUM(amount) FROM monzo_transactions WHERE {where} AND {_SPENT}",
+                    [f"{prev_month}%", *filters],
                 ).fetchone()[0]
 
-                if prev_total_row:
-                    prev = abs(pence_to_pounds(prev_total_row))
+                if prev_total:
+                    prev = abs(pence_to_pounds(prev_total))
                     diff = grand_total - prev
-                    pct = (diff / prev * 100) if prev else 0
                     result["vs_previous"] = {
                         "previous_month": prev_month,
-                        "previous_total": round(prev, 2),
+                        "previous_total": prev,
                         "change": round(diff, 2),
-                        "change_pct": round(pct, 1),
+                        "change_pct": round(diff / prev * 100, 1),
                     }
 
             return format_response(result)
