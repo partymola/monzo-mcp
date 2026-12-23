@@ -5,7 +5,7 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [0.14.0] - 2026-12-23
 
 Your spending totals may go down after this update: money you move into a pot is no longer counted as spent. Synced transactions also stay closer to what Monzo shows, and answers now say when something may be missing. Many of the sync changes smooth out cases you may never have met.
 
@@ -262,7 +262,8 @@ A small release: the container image moves to a newer Python, and a client can n
 - Transaction search across merchant name, description, and notes.
 - Pre-commit hook (`scripts/check-no-data.sh`) blocking commit of databases, tokens, and other secrets.
 
-[Unreleased]: https://github.com/partymola/monzo-mcp/compare/v0.13.1...HEAD
+[Unreleased]: https://github.com/partymola/monzo-mcp/compare/v0.14.0...HEAD
+[0.14.0]: https://github.com/partymola/monzo-mcp/compare/v0.13.1...v0.14.0
 [0.13.1]: https://github.com/partymola/monzo-mcp/compare/v0.13.0...v0.13.1
 [0.13.0]: https://github.com/partymola/monzo-mcp/compare/v0.12.0...v0.13.0
 [0.12.0]: https://github.com/partymola/monzo-mcp/compare/v0.11.1...v0.12.0
