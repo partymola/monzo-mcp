@@ -35,6 +35,11 @@ def _mk(txn_id, *, amount, created, settled, merchant="Acme Grocers", category="
     }
 
 
+def _days_ago(days):
+    moment = datetime.now(timezone.utc) - timedelta(days=days)
+    return moment.strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
 class _FakeApi:
     """Configurable stand-in for monzo_mcp.api with call recording.
 
@@ -414,9 +419,9 @@ class TestCounterpartySync(unittest.TestCase):
 
 
 class TestScaFallback(unittest.TestCase):
-    def test_sca_on_first_fetch_falls_back_to_90_days(self):
-        # First /transactions raises SCA; on page 0 run_sync retries with a
-        # 90-day fallback window. With no prior rows, it records the sca_note.
+    def test_sca_on_first_fetch_falls_back_to_89_days(self):
+        # First /transactions raises SCA; on page 0 run_sync retries with an
+        # 89-day fallback window. With no prior rows, it records the sca_note.
         def txns_for(acct, since, n):
             if n == 1:
                 raise MonzoSCAError("SCA required")
@@ -429,7 +434,7 @@ class TestScaFallback(unittest.TestCase):
 
         self.assertEqual(result["transactions_upserted"], 1)
         self.assertEqual(
-            result["details"][0]["sca_note"], "SCA window expired, fetched last 90 days only"
+            result["details"][0]["sca_note"], "SCA window expired, fetched last 89 days only"
         )
         self.assertNotIn("since_note", result["details"][0])
         self.assertEqual(len(fake.txn_calls_for("acc_1")), 2)  # initial + fallback
@@ -494,10 +499,10 @@ class TestOnlyARefusedStartFallsBack(unittest.TestCase):
                 self.assertEqual(len(calls), 1)
                 self.assertEqual(statuses, ["error"])
 
-    def test_a_start_refused_with_a_400_falls_back_to_90_days(self):
+    def test_a_start_refused_with_a_400_falls_back_to_89_days(self):
         detail, calls, statuses = self._sync(MonzoAPIError("Monzo API error 400", status=400))
         self.assertEqual(
-            detail["since_note"], "Monzo refused the start date, fetched last 90 days only"
+            detail["since_note"], "Monzo refused the start date, fetched last 89 days only"
         )
         self.assertNotIn("sca_note", detail)
         self.assertNotIn("transactions_error", detail)
@@ -506,11 +511,12 @@ class TestOnlyARefusedStartFallsBack(unittest.TestCase):
         self.assertEqual(statuses, ["ok"])
 
     def test_a_start_refused_with_a_400_resumes_from_the_newest_cached_row(self):
+        cached = _days_ago(20)
         detail, calls, statuses = self._sync(
-            MonzoAPIError("Monzo API error 400", status=400),
-            cached=[("old", "2026-01-05T10:00:00Z")],
+            MonzoAPIError("Monzo API error 400", status=400), cached=[("old", cached)]
         )
-        self.assertIn("since=2026-01-05T10:00:00Z", calls[1])
+        self.assertIn(f"since={cached}", calls[1])
+        self.assertEqual(len(calls), 3)  # refused, new rows, re-read
         self.assertNotIn("since_note", detail)
         self.assertNotIn("sca_note", detail)
         self.assertEqual(statuses, ["ok"])
@@ -630,9 +636,10 @@ class TestAccountSelection(unittest.TestCase):
         db_conn = sqlite3.connect(db_path)
         self.addCleanup(db_conn.close)
         db_conn.executescript(SCHEMA)
+        own_newest = _days_ago(20)
         for txn_id, account_id, created in (
-            ("old_ok", "acc_p", "2026-01-01T10:00:00Z"),
-            ("new_business", "acc_business", "2026-03-01T10:00:00Z"),
+            ("old_ok", "acc_p", own_newest),
+            ("new_business", "acc_business", _days_ago(5)),
         ):
             db_conn.execute(
                 "INSERT INTO monzo_transactions (id, account_id, account_type, created, amount) "
@@ -657,8 +664,8 @@ class TestAccountSelection(unittest.TestCase):
         ):
             result = transaction_tools.run_sync()
 
-        self.assertIn("since=2026-01-01T10:00:00Z", fake.txn_calls_for("acc_p")[-1])
-        # It resumed from the cache, so there is no 90-day window to report.
+        self.assertIn(f"since={own_newest}", fake.txn_calls_for("acc_p")[1])
+        # It resumed from the cache, so there is no 89-day window to report.
         self.assertNotIn("sca_note", result["details"][0])
 
 

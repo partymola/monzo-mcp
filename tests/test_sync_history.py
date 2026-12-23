@@ -32,7 +32,7 @@ class Monzo:
         self.now = START
         self.accounts = [dict(PERSONAL)]
         self.transactions = {"acc_p": [], "acc_j": []}
-        self.refuse_after = 91
+        self.refuse_after = 90
         self.refusal = MonzoSCAError("SCA required")
         self.fail = lambda path: None
         self.starts = []
@@ -113,6 +113,97 @@ def query(sql, *params):
 
 def cached_ids():
     return {row[0] for row in query("SELECT id FROM monzo_transactions")}
+
+
+class TestARoutineSyncRereadsWhatMonzoStillServes:
+    def _next_day(self, monzo):
+        monzo.now += timedelta(days=1)
+        return call("monzo_sync")
+
+    def test_a_cached_pending_payment_takes_its_final_amount(self, monzo):
+        fuel = monzo.add("fuel", 80, amount=-10000, settled="")
+        monzo.add("newest", 1)
+        call("monzo_sync")
+        fuel.update(amount=-3500, settled="s")
+        self._next_day(monzo)
+        assert query("SELECT amount, settled FROM monzo_transactions WHERE id = 'tx_fuel'") == [
+            (-3500, "s")
+        ]
+
+    def test_an_account_quiet_for_over_90_days_syncs_again(self, monzo):
+        monzo.add("old", 100)
+        monzo.refuse_after = 400
+        call("monzo_sync")
+        monzo.refuse_after = 90
+        monzo.add("new", 0)
+        detail = self._next_day(monzo)["details"][0]
+        assert cached_ids() == {"tx_old", "tx_new"}
+        assert "sca_note" not in detail
+        # Refused at 335 days, then straight to the re-read: the cached row is
+        # itself a start Monzo would refuse.
+        assert [since for _, since in monzo.starts[-2:]] == [
+            "2025-07-16T00:00:00Z",
+            "2026-03-19T14:30:00Z",
+        ]
+
+    def test_a_hole_left_by_a_late_since_is_filled(self, monzo):
+        monzo.add("old", 40)
+        call("monzo_sync")
+        monzo.add("missed", 20)
+        monzo.add("recent", 3)
+        call("monzo_sync", since=monzo.ago(5)[:10])
+        assert "tx_missed" not in cached_ids()
+        self._next_day(monzo)
+        assert "tx_missed" in cached_ids()
+
+    def test_new_transactions_arrive_even_when_the_reread_fails(self, monzo):
+        for i in range(150):
+            monzo.add(f"{i:03}", 85 - i / 2)
+        call("monzo_sync")
+        monzo.add("new", 0)
+        monzo.fail = lambda path: NETWORK if "since=tx_" in path else None
+        detail = self._next_day(monzo)["details"][0]
+        assert detail["transactions_error"] == str(NETWORK)
+        assert "tx_new" in cached_ids()
+
+    def test_a_row_read_twice_is_counted_once(self, monzo):
+        monzo.add("only", 1)
+        call("monzo_sync")
+        assert self._next_day(monzo)["transactions_upserted"] == 1
+
+
+class TestTheStartActuallyUsed:
+    def _beyond_history(self, monzo):
+        monzo.refuse_after = 340
+        monzo.refusal = MonzoAPIError("Monzo API error 400", status=400)
+
+    def test_a_since_beyond_the_history_gets_the_oldest_start_served(self, monzo):
+        self._beyond_history(monzo)
+        monzo.add("deep", 300)
+        monzo.add("recent", 2)
+        detail = call("monzo_sync", since="2020-01-01")["details"][0]
+        assert cached_ids() == {"tx_deep", "tx_recent"}
+        assert detail["since_used"] == "2025-07-15T00:00:00Z"
+        assert "since_note" not in detail
+
+    def test_a_since_outside_the_sca_window_reports_the_89_day_start(self, monzo):
+        recent = monzo.add("recent", 2)
+        call("monzo_sync")
+        monzo.starts.clear()
+        detail = call("monzo_sync", since="2026-01-01")["details"][0]
+        assert detail["since_used"] == "2026-03-18T14:30:00Z"
+        # 335 days is further back than this `since`, so it is not asked for.
+        assert [since for _, since in monzo.starts] == [
+            "2026-01-01T00:00:00Z",
+            recent["created"],
+            "2026-03-18T14:30:00Z",
+        ]
+
+    def test_a_since_that_was_served_is_not_reported(self, monzo):
+        assert "since_used" not in call("monzo_sync", since="2026-06-01")["details"][0]
+
+    def test_a_routine_sync_does_not_report_its_start(self, monzo):
+        assert "since_used" not in call("monzo_sync")["details"][0]
 
 
 class TestAnAbortedRunLeavesNoDuplicates:

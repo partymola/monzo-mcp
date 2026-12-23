@@ -82,21 +82,76 @@ def _commit_without_duplicate_holds(db) -> set[str]:
     return {row[0] for row in holds}
 
 
+def _get_page(account_id: str, since: str) -> list[dict]:
+    return api.get(
+        f"/transactions?account_id={account_id}&since={since}&limit=100&expand[]=merchant"
+    ).get("transactions", [])
+
+
+def _store_from(db, account_id, account_type, txns, stored: set, removed: set) -> None:
+    """Store a page and every page after it, adding the ids stored and the holds removed."""
+    while txns:
+        for tx in txns:
+            if tx.get("decline_reason"):
+                db.execute("DELETE FROM monzo_transactions WHERE id = ?", (tx["id"],))
+                continue
+
+            merchant_name = None
+            if isinstance(tx.get("merchant"), dict):
+                merchant_name = tx["merchant"].get("name")
+
+            # Bank transfers (faster payments, p2p, bacs) carry the payee
+            # in a counterparty object instead of a merchant
+            counterparty = tx.get("counterparty")
+            if not isinstance(counterparty, dict):
+                counterparty = {}
+
+            db.execute(
+                """INSERT OR REPLACE INTO monzo_transactions
+                   (id, account_id, account_type, created, amount, currency,
+                    description, merchant_name, category, notes, settled,
+                    counterparty_name, counterparty_sort_code,
+                    counterparty_account_number, counterparty_user_id)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                (
+                    tx["id"],
+                    account_id,
+                    account_type,
+                    tx["created"],
+                    tx["amount"],
+                    tx["currency"],
+                    tx.get("description", ""),
+                    merchant_name,
+                    tx.get("category", ""),
+                    tx.get("notes", ""),
+                    tx.get("settled", ""),
+                    counterparty.get("name"),
+                    counterparty.get("sort_code"),
+                    counterparty.get("account_number"),
+                    counterparty.get("user_id"),
+                ),
+            )
+            stored.add(tx["id"])
+
+        removed |= _commit_without_duplicate_holds(db)
+        if len(txns) < 100:
+            return
+        txns = _get_page(account_id, txns[-1]["id"])
+
+
 def run_sync(account_type: str | None = None, since: str | None = None) -> dict:
     """Sync transactions, balances, and pots from the Monzo API into the local cache.
 
-    Fetches up to 11 months of history (within SCA window) or falls back to
-    the last-synced timestamp / 90 days. Handles pagination and auth-hold
-    deduplication automatically. Declined card attempts are not stored.
+    Fetches up to 11 months of history (within SCA window) or the last 89 days.
+    Handles pagination and auth-hold deduplication automatically. Declined card
+    attempts are not stored.
 
     Args:
         account_type: "personal", "joint", or None to sync both
         since: Optional ISO date ("2026-01-01") or datetime ("2026-01-01T14:30:00Z")
-            to start the backfill from, overriding last-sync resumption. Reaching
-            beyond ~90 days only works inside the post-auth SCA window; outside it
-            the request is refused and sync falls back to the newest cached
-            transaction (the value is passed straight to the Monzo API, not gated
-            client-side).
+            to start from instead. It is passed to the Monzo API as it is, not
+            gated client-side. Where Monzo refuses it, the result names the start
+            used as `since_used`.
     """
     since_override = None
     if since is not None:
@@ -110,6 +165,7 @@ def run_sync(account_type: str | None = None, since: str | None = None) -> dict:
                 )
             }
 
+    run_start = datetime.now(timezone.utc)
     db = get_db()
     try:
         # Opened before the first API call, not after it: /accounts is where a
@@ -179,116 +235,55 @@ def run_sync(account_type: str | None = None, since: str | None = None) -> dict:
             except Exception as e:
                 detail["pots_error"] = type(e).__name__
 
-            since = since_override or (datetime.now(timezone.utc) - timedelta(days=335)).strftime(
-                "%Y-%m-%dT00:00:00Z"
-            )
-            added = 0
-            page = 0
-
-            while True:
-                try:
-                    txns = api.get(
-                        f"/transactions?account_id={acct_id}&since={since}&limit=100&expand[]=merchant"
-                    ).get("transactions", [])
-                except (MonzoSCAError, MonzoAPIError) as page_error:
-                    # Monzo refuses a start it will not serve, outside the SCA
-                    # window or beyond its history, with a 403 or a 400.
-                    # Anything else is a failure, not a reason to fetch less
-                    # and report success.
-                    sca = isinstance(page_error, MonzoSCAError)
-                    if page == 0 and (sca or page_error.status == 400):
-                        last_sync = db.execute(
-                            "SELECT MAX(created) FROM monzo_transactions WHERE account_id = ?",
-                            (acct_id,),
-                        ).fetchone()[0]
-                        fallback = last_sync or (
-                            datetime.now(timezone.utc) - timedelta(days=90)
-                        ).strftime("%Y-%m-%dT00:00:00Z")
-                        try:
-                            txns = api.get(
-                                f"/transactions?account_id={acct_id}&since={fallback}&limit=100&expand[]=merchant"
-                            ).get("transactions", [])
-                            if not last_sync and sca:
-                                detail["sca_note"] = "SCA window expired, fetched last 90 days only"
-                            elif not last_sync:
-                                detail["since_note"] = (
-                                    "Monzo refused the start date, fetched last 90 days only"
-                                )
-                        except MonzoSCAError:
-                            detail["sca_note"] = SCA_REQUIRED_NOTE
-                            break
-                        except MonzoAPIError as e:
-                            # Only an SCA refusal earns the SCA note. Telling
-                            # the user to approve something in the app is the
-                            # wrong answer to a dropped connection or an
-                            # unreadable response, and it hides the real cause.
-                            detail["transactions_error"] = str(e)
-                            break
-                    else:
-                        if sca:
-                            detail["sca_note"] = SCA_REQUIRED_NOTE
-                        else:
-                            detail["transactions_error"] = str(page_error)
+            deepest = (run_start - timedelta(days=335)).strftime("%Y-%m-%dT00:00:00Z")
+            asked = since_override or deepest
+            stored = set()
+            try:
+                for start in [asked, deepest] if asked < deepest else [asked]:
+                    try:
+                        txns = _get_page(acct_id, start)
                         break
+                    except (MonzoSCAError, MonzoAPIError) as e:
+                        # Monzo refuses a start it will not serve, outside the
+                        # SCA window or beyond its history, with a 403 or a
+                        # 400. Anything else is a failure, not a reason to
+                        # fetch less and report success.
+                        if not (isinstance(e, MonzoSCAError) or e.status == 400):
+                            raise
+                        refusal = e
+                else:
+                    start = (run_start - timedelta(days=89)).strftime("%Y-%m-%dT%H:%M:%SZ")
+                    newest = db.execute(
+                        "SELECT MAX(created) FROM monzo_transactions WHERE account_id = ?",
+                        (acct_id,),
+                    ).fetchone()[0]
+                    # New transactions first, in case the longer re-read fails.
+                    if newest and newest >= start:
+                        _store_from(db, acct_id, atype, _get_page(acct_id, newest), stored, removed)
+                    txns = _get_page(acct_id, start)
+                    if not newest and isinstance(refusal, MonzoSCAError):
+                        detail["sca_note"] = "SCA window expired, fetched last 89 days only"
+                    elif not newest:
+                        detail["since_note"] = (
+                            "Monzo refused the start date, fetched last 89 days only"
+                        )
+                if since_override and start != since_override:
+                    detail["since_used"] = start
+                _store_from(db, acct_id, atype, txns, stored, removed)
+            except MonzoSCAError:
+                detail["sca_note"] = SCA_REQUIRED_NOTE
+            except MonzoAPIError as e:
+                # Only an SCA refusal earns the SCA note. Telling the user to
+                # approve something in the app is the wrong answer to a dropped
+                # connection or an unreadable response, and it hides the cause.
+                detail["transactions_error"] = str(e)
 
-                if not txns:
-                    break
-
-                for tx in txns:
-                    if tx.get("decline_reason"):
-                        db.execute("DELETE FROM monzo_transactions WHERE id = ?", (tx["id"],))
-                        continue
-
-                    merchant_name = None
-                    if isinstance(tx.get("merchant"), dict):
-                        merchant_name = tx["merchant"].get("name")
-
-                    # Bank transfers (faster payments, p2p, bacs) carry the payee
-                    # in a counterparty object instead of a merchant
-                    counterparty = tx.get("counterparty")
-                    if not isinstance(counterparty, dict):
-                        counterparty = {}
-
-                    db.execute(
-                        """INSERT OR REPLACE INTO monzo_transactions
-                           (id, account_id, account_type, created, amount, currency,
-                            description, merchant_name, category, notes, settled,
-                            counterparty_name, counterparty_sort_code,
-                            counterparty_account_number, counterparty_user_id)
-                           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
-                        (
-                            tx["id"],
-                            acct_id,
-                            atype,
-                            tx["created"],
-                            tx["amount"],
-                            tx["currency"],
-                            tx.get("description", ""),
-                            merchant_name,
-                            tx.get("category", ""),
-                            tx.get("notes", ""),
-                            tx.get("settled", ""),
-                            counterparty.get("name"),
-                            counterparty.get("sort_code"),
-                            counterparty.get("account_number"),
-                            counterparty.get("user_id"),
-                        ),
-                    )
-                    added += 1
-
-                removed |= _commit_without_duplicate_holds(db)
-                page += 1
-                since = txns[-1]["id"]
-
-                if len(txns) < 100:
-                    break
-
-            total_added += added
+            total_added += len(stored)
             total_in_db = db.execute(
                 "SELECT COUNT(*) FROM monzo_transactions WHERE account_type = ?",
                 (atype,),
             ).fetchone()[0]
-            detail["transactions_upserted"] = added
+            detail["transactions_upserted"] = len(stored)
             detail["total_in_db"] = total_in_db
             accounts_synced += 1
             sync_details.append(detail)
@@ -351,7 +346,7 @@ def no_transactions_error(db) -> dict:
 
 
 def auto_sync_if_stale() -> None:
-    """Run an incremental sync if the cache has not been synced today.
+    """Run a sync if the cache has not been synced today.
 
     Silently swallows all errors.
     """
@@ -376,16 +371,19 @@ def auto_sync_if_stale() -> None:
 async def monzo_sync(account_type: AccountType | None = None, since: str | None = None) -> str:
     """Sync transactions, balances, and pots from the Monzo API into the local cache.
 
-    Fetches up to 11 months of history (within SCA window) or falls back to
-    the last-synced timestamp / 90 days. Handles pagination and auth-hold
-    deduplication automatically. Declined card attempts are not stored. Only
-    current and joint accounts are synced; any other is listed as skipped.
+    Fetches up to 11 months of history (within SCA window) or the last 89 days,
+    and updates cached transactions that changed. Handles pagination and
+    auth-hold deduplication automatically. Declined card attempts are not
+    stored. Only current and joint accounts are synced; any other is listed as
+    skipped. `transactions_upserted` counts every transaction read, most of them
+    already cached, so it is not a count of new ones.
 
     Args:
         account_type: "personal", "joint", or None to sync both
         since: Optional ISO date ("2026-01-01") or datetime ("2026-01-01T14:30:00Z")
-            to start the backfill from, overriding last-sync resumption. Reaching
-            beyond ~90 days only works inside the post-auth SCA window.
+            to start from instead. Reaching beyond ~90 days only works inside the
+            post-auth SCA window. If Monzo refuses it, `since_used` in the result
+            is the start used.
     """
     result = await anyio.to_thread.run_sync(lambda: run_sync(account_type, since))
     return format_response(result)

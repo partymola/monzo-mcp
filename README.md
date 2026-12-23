@@ -14,7 +14,7 @@ Unlike other Monzo MCP implementations that use raw bearer tokens (which expire 
 - **7 read-only tools** - no write operations, no money movement
 - **OAuth with auto-refresh** - tokens refresh automatically, no manual regeneration
 - **Local transaction cache** - SQLite database survives Monzo's 90-day SCA window
-- **Auto-sync on demand** - the cache-reading tools run an incremental sync automatically if the cache wasn't synced today, so you rarely need to call `monzo_sync` by hand
+- **Auto-sync on demand** - the cache-reading tools sync automatically if the cache wasn't synced today, so you rarely need to call `monzo_sync` by hand
 - **Spending analysis** - category breakdowns, top merchants, month-over-month comparison
 - **Transaction search** - search by merchant, payee (counterparty), description, or notes across cached history
 - **Counterparty details** - bank transfers (faster payments, p2p, Bacs) are cached with the payee's name, sort code, and account number
@@ -105,7 +105,7 @@ claude mcp add -s user monzo -- \
 
 `-i` is required - the server speaks JSON-RPC over stdin and stdout.
 
-**Sync straight away.** The 11-month backfill closes 5 minutes after you approve in the Monzo app (see [Monzo SCA window](#monzo-sca-window)), and this route is longer than a source install - so call `monzo_sync` as soon as the server is registered. Miss it and you silently get 90 days instead, with no error.
+**Sync straight away.** The 11-month backfill closes 5 minutes after you approve in the Monzo app (see [Monzo SCA window](#monzo-sca-window)), and this route is longer than a source install - so call `monzo_sync` as soon as the server is registered. Miss it and you get the last 89 days instead, with a note in the result rather than an error.
 
 To keep the files somewhere you can read them, use a bind mount instead of a named volume. The container runs as root and writes credentials owner-only, so without `--user` they end up root-owned:
 
@@ -152,9 +152,9 @@ Monzo's Strong Customer Authentication (SCA) limits transaction history access:
 
 The local SQLite cache preserves all synced transactions permanently, so run `monzo_sync` promptly after `monzo-mcp auth`.
 
-To backfill a specific range, pass `since` to `monzo_sync` - an ISO date (`2026-01-01`) or datetime (`2026-01-01T14:30:00Z`). Within the last 90 days this works at any time. Reaching further back only works inside the SCA window; outside it the request is refused, and the sync quietly fetches only what is newer than the newest cached transaction.
+To backfill a specific range, pass `since` to `monzo_sync` - an ISO date (`2026-01-01`) or datetime (`2026-01-01T14:30:00Z`). Within the last 90 days this works at any time. Reaching further back only works inside the SCA window. If Monzo refuses the date, the sync fetches what it can, and `since_used` in the result says where it started.
 
-Older cached transactions gain fields added in newer versions (e.g. counterparty/payee details on bank transfers) only when re-fetched, which a post-auth full sync does for the history it re-pulls.
+Every sync reads the last 89 days again. A pending payment that settles for a different amount is corrected then. Older cached transactions change only when a sync inside the SCA window reaches them. The same goes for fields added in newer versions, such as payee details on bank transfers.
 
 ## Security
 
