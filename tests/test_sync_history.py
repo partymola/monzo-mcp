@@ -1,0 +1,147 @@
+"""What the cache holds after several syncs, and what the tools say about it.
+
+A fake Monzo that refuses a start older than 90 days outside the SCA window is
+synced repeatedly through the registered tools, over a real cache file and a
+clock the test moves.
+"""
+
+import asyncio
+import json
+from datetime import datetime, timedelta, timezone
+from urllib.parse import parse_qs, urlparse
+
+import pytest
+
+import monzo_mcp.cli  # noqa: F401 - registers the tools exactly as production does
+from monzo_mcp import api, db
+from monzo_mcp.api import MonzoAPIError, MonzoAuthError, MonzoSCAError
+from monzo_mcp.mcp_instance import mcp
+from monzo_mcp.tools import transaction_tools
+from tests.isolated_files import write_credentials
+
+START = datetime(2026, 6, 15, 14, 30, tzinfo=timezone.utc)
+PERSONAL = {"id": "acc_p", "type": "uk_retail"}
+JOINT = {"id": "acc_j", "type": "uk_retail_joint"}
+NETWORK = MonzoAPIError("Network error. Check your connection.")
+
+
+class Monzo:
+    """`refuse_after` is how far back a start is served, in days."""
+
+    def __init__(self):
+        self.now = START
+        self.accounts = [dict(PERSONAL)]
+        self.transactions = {"acc_p": [], "acc_j": []}
+        self.refuse_after = 91
+        self.refusal = MonzoSCAError("SCA required")
+        self.fail = lambda path: None
+        self.starts = []
+
+    def ago(self, days, **more):
+        moment = self.now - timedelta(days=days, **more)
+        return moment.strftime("%Y-%m-%dT%H:%M:%S.000Z")
+
+    def add(self, txn_id, days_ago, *, account="acc_p", amount=-1000, settled="s", **fields):
+        txn = {
+            "id": f"tx_{txn_id}",
+            "created": self.ago(days_ago),
+            "amount": amount,
+            "currency": "GBP",
+            "description": "COFFEE SHOP",
+            "merchant": {"name": f"Coffee Shop {txn_id}"},
+            "category": "eating_out",
+            "notes": "",
+            "settled": settled,
+        }
+        txn.update(fields)
+        self.transactions[account].append(txn)
+        return txn
+
+    def get(self, path):
+        error = self.fail(path)
+        if error:
+            raise error
+        query = parse_qs(urlparse(path).query)
+        if path == "/accounts":
+            return {"accounts": self.accounts}
+        if path.startswith("/balance"):
+            return {"balance": 1000, "currency": "GBP"}
+        if path.startswith("/pots"):
+            return {"pots": []}
+        account, since = query["account_id"][0], query["since"][0]
+        rows = sorted(self.transactions[account], key=lambda t: t["created"])
+        if since.startswith("tx_"):
+            after = [t["id"] for t in rows].index(since) + 1
+            return {"transactions": rows[after : after + 100]}
+        self.starts.append((account, since))
+        if since < self.ago(self.refuse_after):
+            raise self.refusal
+        return {"transactions": [t for t in rows if t["created"] >= since][:100]}
+
+
+@pytest.fixture
+def monzo(monkeypatch):
+    fake = Monzo()
+
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return fake.now.astimezone(tz)
+
+    write_credentials(tokens={}, creds={})
+    monkeypatch.setattr(db, "_schema_initialized", False)
+    monkeypatch.setattr(db, "datetime", Clock)
+    monkeypatch.setattr(transaction_tools, "datetime", Clock)
+    monkeypatch.setattr(api, "get", fake.get)
+    return fake
+
+
+def call(tool, **args):
+    result = asyncio.run(mcp.call_tool(tool, args))
+    return json.loads(result.content[0].text)
+
+
+def query(sql, *params):
+    conn = db.get_db()
+    try:
+        rows = [tuple(row) for row in conn.execute(sql, params)]
+        conn.commit()
+        return rows
+    finally:
+        conn.close()
+
+
+def cached_ids():
+    return {row[0] for row in query("SELECT id FROM monzo_transactions")}
+
+
+class TestASyncLimitedToOneAccount:
+    def test_the_other_account_still_gets_its_automatic_sync(self, monzo):
+        monzo.accounts.append(dict(JOINT))
+        monzo.add("joint", 1, account="acc_j")
+        call("monzo_sync", account_type="personal")
+        call("monzo_list_transactions", account_type="joint")
+        assert "tx_joint" in cached_ids()
+
+    def test_a_full_sync_still_stops_the_automatic_one_for_the_day(self, monzo):
+        call("monzo_sync")
+        call("monzo_sync", account_type="personal")
+        before = len(monzo.starts)
+        call("monzo_list_transactions")
+        assert len(monzo.starts) == before
+
+    @pytest.mark.parametrize("ending", ["ok", "no accounts", "exception"])
+    def test_every_exit_marks_the_run(self, monzo, ending):
+        if ending == "no accounts":
+            monzo.accounts = []
+        if ending == "exception":
+            monzo.fail = lambda path: MonzoAuthError("Access token invalid.")
+        try:
+            call("monzo_sync", account_type="joint")
+        except Exception:  # noqa: BLE001 - the row is what is under test
+            assert ending == "exception"
+        assert query("SELECT account_type FROM sync_log") == [("joint",)]
+
+    def test_a_full_sync_is_not_marked(self, monzo):
+        call("monzo_sync")
+        assert query("SELECT account_type FROM sync_log") == [(None,)]

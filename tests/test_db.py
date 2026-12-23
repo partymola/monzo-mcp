@@ -8,7 +8,14 @@ from pathlib import Path
 from unittest.mock import patch
 
 from monzo_mcp import db as db_module
-from monzo_mcp.db import SCHEMA, get_db, log_sync, migrate, save_balance
+from monzo_mcp.db import (
+    SCHEMA,
+    get_db,
+    get_last_sync_attempt,
+    log_sync,
+    migrate,
+    save_balance,
+)
 
 
 def make_test_db():
@@ -82,6 +89,21 @@ class TestMigrate(unittest.TestCase):
         row = db.execute("SELECT id, counterparty_name FROM monzo_transactions").fetchone()
         self.assertEqual(row[0], "tx_old")
         self.assertIsNone(row[1])
+
+    def test_sync_rows_from_an_older_schema_count_as_full_syncs(self):
+        db = sqlite3.connect(":memory:")
+        db.row_factory = sqlite3.Row
+        db.executescript(
+            """CREATE TABLE sync_log (id INTEGER PRIMARY KEY AUTOINCREMENT, synced_at TEXT,
+               status TEXT, records_added INTEGER, notes TEXT);
+               INSERT INTO sync_log (synced_at, status) VALUES ('2026-02-01T00:00:00+00:00', 'ok');
+            """
+        )
+        db.executescript(SCHEMA)
+        migrate(db)
+        self.assertEqual(get_last_sync_attempt(db), "2026-02-01T00:00:00+00:00")
+        log_sync(db, "ok", 0, "", "joint")
+        self.assertEqual(get_last_sync_attempt(db), "2026-02-01T00:00:00+00:00")
 
     def test_idempotent_on_current_schema(self):
         db = make_test_db()

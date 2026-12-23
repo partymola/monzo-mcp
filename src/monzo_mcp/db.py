@@ -43,7 +43,8 @@ CREATE TABLE IF NOT EXISTS sync_log (
     synced_at TEXT,
     status TEXT,
     records_added INTEGER,
-    notes TEXT
+    notes TEXT,
+    account_type TEXT
 );
 """
 
@@ -51,25 +52,29 @@ _schema_initialized = False
 
 # Columns added after the original schema; CREATE TABLE IF NOT EXISTS does not
 # extend existing tables, so these are applied via ALTER TABLE on first open.
-_TXN_ADDED_COLUMNS = (
-    "counterparty_name",
-    "counterparty_sort_code",
-    "counterparty_account_number",
-    "counterparty_user_id",
-)
+_ADDED_COLUMNS = {
+    "monzo_transactions": (
+        "counterparty_name",
+        "counterparty_sort_code",
+        "counterparty_account_number",
+        "counterparty_user_id",
+    ),
+    "sync_log": ("account_type",),
+}
 
 
 def migrate(db: sqlite3.Connection) -> None:
     """Add any missing columns to a database created with an older schema."""
-    existing = {row[1] for row in db.execute("PRAGMA table_info(monzo_transactions)").fetchall()}
-    missing = [col for col in _TXN_ADDED_COLUMNS if col not in existing]
-    for col in missing:
-        try:
-            db.execute(f"ALTER TABLE monzo_transactions ADD COLUMN {col} TEXT")
-        except sqlite3.OperationalError:
-            pass  # another process added the column concurrently
-    if missing:
-        db.commit()
+    for table, columns in _ADDED_COLUMNS.items():
+        existing = {row[1] for row in db.execute(f"PRAGMA table_info({table})").fetchall()}
+        for col in columns:
+            if col in existing:
+                continue
+            try:
+                db.execute(f"ALTER TABLE {table} ADD COLUMN {col} TEXT")
+            except sqlite3.OperationalError:
+                pass  # another process added the column concurrently
+    db.commit()
 
 
 def get_db() -> sqlite3.Connection:
@@ -110,18 +115,27 @@ def save_balance(
     db.commit()
 
 
-def log_sync(db: sqlite3.Connection, status: str, records_added: int, notes: str = ""):
-    """Record a sync event."""
+def log_sync(
+    db: sqlite3.Connection,
+    status: str,
+    records_added: int,
+    notes: str = "",
+    account_type: str | None = None,
+):
+    """Record a sync event. `account_type` is the one it was limited to, if any."""
     db.execute(
-        "INSERT INTO sync_log (synced_at, status, records_added, notes) VALUES (?, ?, ?, ?)",
-        (datetime.now(timezone.utc).isoformat(), status, records_added, notes),
+        "INSERT INTO sync_log (synced_at, status, records_added, notes, account_type) "
+        "VALUES (?, ?, ?, ?, ?)",
+        (datetime.now(timezone.utc).isoformat(), status, records_added, notes, account_type),
     )
     db.commit()
 
 
 def get_last_sync_attempt(db: sqlite3.Connection) -> str | None:
-    """Return the ISO timestamp of the most recent sync of any status, or None."""
-    row = db.execute("SELECT MAX(synced_at) AS t FROM sync_log").fetchone()
+    """Return the ISO timestamp of the latest sync of every account, any status, or None."""
+    row = db.execute(
+        "SELECT MAX(synced_at) AS t FROM sync_log WHERE account_type IS NULL"
+    ).fetchone()
     if row and row["t"]:
         return row["t"]
     return None

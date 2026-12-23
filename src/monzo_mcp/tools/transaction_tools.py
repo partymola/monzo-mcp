@@ -99,7 +99,7 @@ def run_sync(account_type: str | None = None, since: str | None = None) -> dict:
         accounts_data = api.get("/accounts")
         accounts = accounts_data.get("accounts", [])
         if not accounts:
-            log_sync(db, "error", 0, "no accounts")
+            log_sync(db, "error", 0, "no accounts", account_type)
             return {"error": "No Monzo accounts found"}
 
         total_added = 0
@@ -298,7 +298,7 @@ def run_sync(account_type: str | None = None, since: str | None = None) -> dict:
         notes = f"accounts={accounts_synced}, dupes_removed={dupes}"
         if any(d.get("sca_note") == SCA_REQUIRED_NOTE for d in sync_details):
             notes += f", {SCA_REQUIRED_MARK}"
-        log_sync(db, status, total_added, notes)
+        log_sync(db, status, total_added, notes, account_type)
 
         return {
             "accounts_synced": accounts_synced,
@@ -312,7 +312,7 @@ def run_sync(account_type: str | None = None, since: str | None = None) -> dict:
         # that caused it.
         status = "auth_error" if isinstance(e, MonzoAuthError) else "error"
         try:
-            log_sync(db, status, 0, f"unexpected {type(e).__name__}")
+            log_sync(db, status, 0, f"unexpected {type(e).__name__}", account_type)
         except Exception:
             logger.error("Could not record a failed sync")
         raise
