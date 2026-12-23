@@ -12,7 +12,7 @@ import json
 import sqlite3
 import unittest
 from contextlib import contextmanager
-from datetime import date
+from datetime import datetime, timedelta
 from unittest.mock import Mock, patch
 
 from monzo_mcp import helpers
@@ -122,23 +122,27 @@ def make_db(txns=FIXTURE_TXNS):
     return db
 
 
-class _FixedDate(date):
-    """date subclass with a pinned today() so vs_previous is deterministic."""
+def _clock(utc_day):
+    """A datetime class at noon UTC that day, whose local date is a month ahead."""
 
-    @classmethod
-    def today(cls):
-        return cls(2026, 2, 15)
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            moment = datetime.fromisoformat(f"{utc_day}T12:00:00+00:00")
+            return moment if tz else (moment + timedelta(days=31)).replace(tzinfo=None)
+
+    return Clock
 
 
 @contextmanager
-def _patched(db):
-    """Patch out auth, the DB, auto-sync, and today() for a tool call."""
+def _patched(db, today="2026-02-15"):
+    """Patch out auth, the DB, auto-sync, and the clock for a tool call."""
     with (
         patch.object(helpers, "MONZO_CLIENT_PATH", _Exists()),
         patch.object(helpers, "MONZO_TOKENS_PATH", _Exists()),
         patch.object(analysis_tools, "get_db", lambda: db),
         patch.object(analysis_tools, "auto_sync_if_stale", lambda: None),
-        patch.object(analysis_tools, "date", _FixedDate),
+        patch.object(analysis_tools, "datetime", _clock(today), create=True),
     ):
         yield
 
@@ -153,8 +157,8 @@ class _NotExists:
         return False
 
 
-def run_spending(db, **kwargs):
-    with _patched(db):
+def run_spending(db, today="2026-02-15", **kwargs):
+    with _patched(db, today):
         return json.loads(asyncio.run(analysis_tools.monzo_spending(**kwargs)))
 
 
@@ -506,6 +510,55 @@ class TestPotTransfersAndRefundsAreNotSpending(unittest.TestCase):
             ("2026-01-03", -50000, POT), ("2026-01-04", -1000, {}), ("2026-02-04", -1000, {})
         )
         self.assertEqual(run_spending(db)["vs_previous"]["change"], 0.0)
+
+
+class TestTheComparisonStopsAtTheSameDay(unittest.TestCase):
+    def _every_day(self, *months):
+        return _db_of(
+            *((f"{month}-{day:02}", -100, {}) for month, days in months for day in range(1, days))
+        )
+
+    def test_part_of_a_month_is_compared_with_the_same_part(self):
+        db = self._every_day(("2026-01", 32), ("2026-02", 16))
+        vs = run_spending(db, today="2026-02-15")["vs_previous"]
+        self.assertEqual(vs["previous_through"], "2026-01-15")
+        self.assertEqual(vs["previous_total"], 15.0)
+        self.assertEqual(vs["change"], 0.0)
+
+    def test_a_shorter_previous_month_is_compared_whole(self):
+        for today in ("2026-03-28", "2026-03-31"):
+            with self.subTest(today=today):
+                db = self._every_day(("2026-02", 29), ("2026-03", 32))
+                vs = run_spending(db, today=today)["vs_previous"]
+                self.assertEqual(vs["previous_through"], "2026-02-28")
+                self.assertEqual(vs["previous_total"], 28.0)
+
+    def test_january_is_compared_with_december_of_the_year_before(self):
+        db = self._every_day(("2025-12", 32), ("2026-01", 11))
+        vs = run_spending(db, today="2026-01-10")["vs_previous"]
+        self.assertEqual(vs["previous_month"], "2025-12")
+        self.assertEqual(vs["previous_through"], "2025-12-10")
+        self.assertEqual(vs["previous_total"], 10.0)
+
+    def _covered_from_20_january(self, *months):
+        db = self._every_day(*months)
+        db.execute(
+            "INSERT INTO coverage (account_id, account_type, covered_from) "
+            "VALUES ('acc_p', 'personal', '2026-01-20T00:00:00Z')"
+        )
+        db.commit()
+        return db
+
+    def test_the_warning_covers_the_month_compared_with(self):
+        db = self._covered_from_20_january(("2026-01", 32), ("2026-02", 16))
+        self.assertIn("complete only from 2026-01-20", run_spending(db)["warning"])
+
+    def test_without_a_comparison_the_month_before_is_not_warned_about(self):
+        both, one = (("2026-01", 32), ("2026-02", 16)), (("2026-02", 16),)
+        for months, args in ((both, {"month": "2026-02"}), (both, {"detail": True}), (one, {})):
+            with self.subTest(args=args):
+                result = run_spending(self._covered_from_20_january(*months), **args)
+                self.assertNotIn("warning", result)
 
 
 class TestAccountEcho(unittest.TestCase):

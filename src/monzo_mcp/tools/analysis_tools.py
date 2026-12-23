@@ -1,6 +1,6 @@
 """Spending analysis tools."""
 
-from datetime import date, timedelta
+from datetime import datetime, timedelta, timezone
 
 import anyio
 
@@ -37,6 +37,10 @@ async def monzo_spending(
     arrives and is not taken off any total. Both follow the same filters as the
     spending.
 
+    With no `month`, `vs_previous` compares this month so far with the same days
+    of the month before, up to and including `previous_through`. Months and days
+    are in UTC.
+
     Every result carries `account_type`, echoing the filter applied and null
     when unfiltered, so a zero total says which account it measured. `last_sync`
     says when the cache was last synced and how that ended. A `warning` means
@@ -59,7 +63,8 @@ async def monzo_spending(
             if count == 0:
                 return format_response(no_transactions_error(db))
 
-            target_month = month or date.today().strftime("%Y-%m")
+            today = datetime.now(timezone.utc).date()
+            target_month = month or today.strftime("%Y-%m")
 
             conditions = ["created LIKE ?"]
             filters = []
@@ -85,8 +90,8 @@ async def monzo_spending(
             common = {
                 "pot_transfers": {"in": pence_to_pounds(pot_in), "out": pence_to_pounds(pot_out)},
                 "refunds": {"count": refund_count, "total": pence_to_pounds(refund_total)},
-                **cache_status(db, account_type, f"{target_month}-01"),
             }
+            period_start = f"{target_month}-01"
 
             if detail:
                 rows = db.execute(
@@ -113,6 +118,7 @@ async def monzo_spending(
                         "count": len(rows),
                         "total": pence_to_pounds(sum(r["amount"] for r in rows)),
                         **common,
+                        **cache_status(db, account_type, period_start),
                     }
                 )
 
@@ -156,26 +162,31 @@ async def monzo_spending(
             }
 
             if not month:
-                prev_month = (date.today().replace(day=1) - timedelta(days=1)).strftime("%Y-%m")
+                prev_end = today.replace(day=1) - timedelta(days=1)
+                prev_month = prev_end.strftime("%Y-%m")
+                through = prev_end.replace(day=min(today.day, prev_end.day)).isoformat()
                 # The same category and account filters as the month above it.
                 # Comparing a filtered month against an unfiltered one reports
                 # the difference between two different questions as a change.
                 prev_total = db.execute(
-                    f"SELECT SUM(amount) FROM monzo_transactions WHERE {where} AND {_SPENT}",
-                    [f"{prev_month}%", *filters],
+                    f"SELECT SUM(amount) FROM monzo_transactions WHERE {where} AND {_SPENT} "
+                    "AND SUBSTR(created, 1, 10) <= ?",
+                    [f"{prev_month}%", *filters, through],
                 ).fetchone()[0]
 
                 if prev_total:
+                    period_start = f"{prev_month}-01"
                     prev = abs(pence_to_pounds(prev_total))
                     diff = grand_total - prev
                     result["vs_previous"] = {
                         "previous_month": prev_month,
+                        "previous_through": through,
                         "previous_total": prev,
                         "change": round(diff, 2),
                         "change_pct": round(diff / prev * 100, 1),
                     }
 
-            return format_response(result)
+            return format_response({**result, **cache_status(db, account_type, period_start)})
         finally:
             db.close()
 

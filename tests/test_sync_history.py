@@ -17,7 +17,7 @@ import monzo_mcp.cli  # noqa: F401 - registers the tools exactly as production d
 from monzo_mcp import api, db
 from monzo_mcp.api import MonzoAPIError, MonzoAuthError, MonzoSCAError
 from monzo_mcp.mcp_instance import mcp
-from monzo_mcp.tools import transaction_tools
+from monzo_mcp.tools import analysis_tools, transaction_tools
 from tests.isolated_files import write_credentials
 
 START = datetime(2026, 6, 15, 14, 30, tzinfo=timezone.utc)
@@ -93,6 +93,7 @@ def monzo(monkeypatch):
     monkeypatch.setattr(db, "_schema_initialized", False)
     monkeypatch.setattr(db, "datetime", Clock)
     monkeypatch.setattr(transaction_tools, "datetime", Clock)
+    monkeypatch.setattr(analysis_tools, "datetime", Clock)
     monkeypatch.setattr(api, "get", fake.get)
     return fake
 
