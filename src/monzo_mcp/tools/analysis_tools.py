@@ -7,7 +7,14 @@ import anyio
 from ..db import get_db
 from ..helpers import AccountType, format_response, parse_month, pence_to_pounds, require_auth
 from ..mcp_instance import mcp
-from .transaction_tools import auto_sync_if_stale, cache_status, no_transactions_error
+from .transaction_tools import (
+    CATEGORY,
+    CATEGORY_MATCHES,
+    auto_sync_if_stale,
+    cache_status,
+    no_transactions_error,
+    unknown_category_error,
+)
 
 # Monzo describes a move to or from a pot by the pot's id. GLOB, because in
 # LIKE the `_` matches any character. COALESCE, because one NULL would make the
@@ -48,7 +55,8 @@ async def monzo_spending(
 
     Args:
         month: Month in YYYY-MM format (default: current month)
-        category: Filter by category, e.g. "groceries", "eating_out", "transport"
+        category: Filter by category, any case, e.g. "groceries", "eating_out",
+            "transport", or "(uncategorised)"
         account_type: "personal" or "joint" (default: all)
         detail: If true, return individual transactions instead of category summary
     """
@@ -69,7 +77,10 @@ async def monzo_spending(
             conditions = ["created LIKE ?"]
             filters = []
             if category:
-                conditions.append("category = ?")
+                unknown = unknown_category_error(db, category)
+                if unknown:
+                    return format_response(unknown)
+                conditions.append(CATEGORY_MATCHES)
                 filters.append(category)
             if account_type:
                 conditions.append("account_type = ?")
@@ -123,9 +134,9 @@ async def monzo_spending(
                 )
 
             rows = db.execute(
-                f"""SELECT category, COUNT(*) as cnt, SUM(amount) as total
+                f"""SELECT {CATEGORY} AS label, COUNT(*) as cnt, SUM(amount) as total
                     FROM monzo_transactions WHERE {where} AND {_SPENT}
-                    GROUP BY category ORDER BY total ASC""",
+                    GROUP BY label ORDER BY total ASC""",
                 params,
             ).fetchall()
             grand_total = abs(pence_to_pounds(sum(r["total"] for r in rows)))
@@ -143,7 +154,7 @@ async def monzo_spending(
                 "account_type": account_type,
                 "categories": [
                     {
-                        "category": r["category"] or "(uncategorised)",
+                        "category": r["label"],
                         "count": r["cnt"],
                         "total": abs(pence_to_pounds(r["total"])),
                     }

@@ -84,6 +84,8 @@ BAD_VALUES = {
         "2026-01-01T14:30:00Z",
     ],
     "before": ["not-a-date", "20260101", "2026-01-01 14:30", "2026-01-01T14:30:00Z"],
+    # SQLite reads a negative LIMIT as none, and 0 answers as if nothing matched.
+    "limit": ["0", "-1"],
 }
 
 # `monzo_sync` sends `since` to the Monzo API rather than comparing it against
@@ -280,6 +282,106 @@ class TestTheSchemaAdvertisesTheAccountTypes(unittest.TestCase):
                     [["personal", "joint"]],
                     f"{name} does not constrain account_type in its schema",
                 )
+
+
+class TestTheSchemaAdvertisesTheSmallestLimit(unittest.TestCase):
+    def test_every_tool_taking_a_limit_declares_its_minimum(self):
+        limits = {
+            name: tool.input_schema["properties"]["limit"]
+            for name, tool in _TOOLS.items()
+            if "limit" in tool.input_schema.get("properties", {})
+        }
+        self.assertEqual(set(limits), {"monzo_list_transactions", "monzo_search_transactions"})
+        for name, schema in limits.items():
+            with self.subTest(tool=name):
+                self.assertEqual(schema.get("minimum"), 1)
+
+
+class TestACategoryIsMatchedOrRefused(unittest.TestCase):
+    """The fixture's only category is groceries, plus one of each empty kind."""
+
+    TOOLS_TAKING_ONE = ("monzo_list_transactions", "monzo_spending")
+
+    def _call(self, name, category, extra_rows=(("e1", ""), ("e2", None))):
+        fixture = _db
+
+        def with_extra_rows():
+            conn = fixture()
+            conn.executemany(
+                "INSERT INTO monzo_transactions (id, account_type, created, amount, category) "
+                "VALUES (?, 'personal', '2026-02-04T09:00:00Z', -300, ?)",
+                extra_rows,
+            )
+            conn.commit()
+            return conn
+
+        args = {"category": category}
+        if name == "monzo_spending":
+            args["month"] = "2026-02"
+        with patch(f"{__name__}._db", with_extra_rows):
+            raised, text = call(name, args)
+        self.assertIsNone(raised, raised)
+        return json.loads(text)
+
+    def test_every_tool_taking_a_category_is_covered_here(self):
+        taking = [n for n, t in _TOOLS.items() if "category" in t.input_schema["properties"]]
+        self.assertEqual(sorted(taking), sorted(self.TOOLS_TAKING_ONE))
+
+    def test_case_is_ignored(self):
+        for written in ("groceries", "Groceries", "GROCERIES"):
+            with self.subTest(written=written):
+                listed = self._call("monzo_list_transactions", written)
+                self.assertEqual(listed["total_matches"], 4)
+                self.assertEqual(self._call("monzo_spending", written)["grand_total"], 50.0)
+
+    def test_uncategorised_matches_both_empty_kinds(self):
+        for written in ("(uncategorised)", "(Uncategorised)"):
+            with self.subTest(written=written):
+                listed = self._call("monzo_list_transactions", written)
+                self.assertEqual({t["id"] for t in listed["transactions"]}, {"e1", "e2"})
+                spent = self._call("monzo_spending", written)
+                self.assertEqual(
+                    spent["categories"],
+                    [{"category": "(uncategorised)", "count": 2, "total": 6.0}],
+                )
+
+    def test_an_unknown_category_is_answered_with_the_known_ones(self):
+        for name in self.TOOLS_TAKING_ONE:
+            with self.subTest(tool=name):
+                self.assertEqual(
+                    self._call(name, "grocery"),
+                    {
+                        "error": "No cached transaction has the category 'grocery'.",
+                        "known_categories": ["groceries", "(uncategorised)"],
+                    },
+                )
+
+    def test_the_known_ones_are_capped_most_used_first(self):
+        rows = [(f"x{i}", f"custom_{i:02}") for i in range(40)]
+        known = self._call("monzo_spending", "grocery", rows)["known_categories"]
+        self.assertEqual(len(known), 30)
+        self.assertEqual(known[:2], ["groceries", "custom_00"])
+
+    def test_a_known_category_absent_from_the_period_is_not_an_error(self):
+        result = self._call("monzo_spending", "transport", [("t9", "transport")])
+        self.assertEqual(result["grand_total"], 3.0)
+        raised, text = call("monzo_spending", {"category": "groceries", "month": "2026-05"})
+        self.assertIsNone(raised, raised)
+        self.assertEqual(json.loads(text)["grand_total"], 0)
+
+
+class TestAListingCountsWhatItLeavesOut(unittest.TestCase):
+    def test_the_total_is_of_every_match_not_of_the_rows_returned(self):
+        for name, args in (
+            ("monzo_list_transactions", {"since": "2026-02-01"}),
+            ("monzo_search_transactions", {"query": "shop", "since": "2026-02-01"}),
+        ):
+            with self.subTest(tool=name):
+                raised, text = call(name, {**args, "limit": 2})
+                self.assertIsNone(raised, raised)
+                result = json.loads(text)
+                self.assertEqual([t["id"] for t in result["transactions"]], ["t4", "t3"])
+                self.assertEqual(result["total_matches"], 3)
 
 
 class TestAMonthIsNormalisedNotJustChecked(unittest.TestCase):

@@ -4,9 +4,10 @@ import functools
 import json
 import logging
 from datetime import datetime
-from typing import Any, Literal
+from typing import Annotated, Any, Literal
 
 from mcp.server.mcpserver.exceptions import ToolError
+from pydantic import Field
 
 from .config import MONZO_CLIENT_PATH, MONZO_TOKENS_PATH
 from .errors import InvalidDateError, MonzoError
@@ -27,6 +28,7 @@ def format_response(result: Any) -> str:
 # The constraint lives in the annotation so it reaches the tool schema, which
 # is what the model reads and what the server validates a call against.
 AccountType = Literal["personal", "joint"]
+Limit = Annotated[int, Field(ge=1)]
 
 # Monzo's account `type` for each value above, and the only two the API
 # documents. Any other type (a rewards or business account) is not synced or

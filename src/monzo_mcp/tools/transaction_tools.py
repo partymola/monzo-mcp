@@ -19,6 +19,7 @@ from ..db import (
 from ..helpers import (
     ACCOUNT_TYPES,
     AccountType,
+    Limit,
     format_response,
     parse_day,
     pence_to_pounds,
@@ -485,8 +486,32 @@ async def monzo_sync(account_type: AccountType | None = None, since: str | None 
     return format_response(result)
 
 
+# A row's category as the tools show it, with '' and NULL under one label.
+CATEGORY = "COALESCE(NULLIF(category, ''), '(uncategorised)')"
+CATEGORY_MATCHES = f"{CATEGORY} = ? COLLATE NOCASE"
+
+
+def unknown_category_error(db, category: str) -> dict | None:
+    """The answer to a category no cached transaction has, or None if one does."""
+    found = db.execute(
+        f"SELECT 1 FROM monzo_transactions WHERE {CATEGORY_MATCHES} LIMIT 1", (category,)
+    ).fetchone()
+    if found:
+        return None
+    known = db.execute(
+        f"SELECT {CATEGORY} AS label FROM monzo_transactions "
+        "GROUP BY label ORDER BY COUNT(*) DESC, label LIMIT 30"
+    ).fetchall()
+    return {
+        "error": f"No cached transaction has the category {category!r}.",
+        "known_categories": [row[0] for row in known],
+    }
+
+
 def _list_response(db, where, params, limit, account_type, start) -> str:
     """The newest rows matching `where`, as the listing and search tools return them."""
+    matches = db.execute(f"SELECT COUNT(*) FROM monzo_transactions WHERE {where}", params)
+    total = matches.fetchone()[0]
     rows = db.execute(
         f"SELECT * FROM monzo_transactions WHERE {where} ORDER BY created DESC LIMIT ?",
         [*params, limit],
@@ -495,6 +520,7 @@ def _list_response(db, where, params, limit, account_type, start) -> str:
         {
             "account_type": account_type,
             "transactions": [_format_transaction(r) for r in rows],
+            "total_matches": total,
             **cache_status(db, account_type, start),
         }
     )
@@ -508,7 +534,7 @@ async def monzo_list_transactions(
     before: str | None = None,
     category: str | None = None,
     merchant: str | None = None,
-    limit: int = 50,
+    limit: Limit = 50,
 ) -> str:
     """List transactions from the local cache.
 
@@ -527,9 +553,11 @@ async def monzo_list_transactions(
         account_type: "personal" or "joint" (default: all)
         since: Start date, e.g. "2026-01-01" (inclusive)
         before: End date, e.g. "2026-02-01" (exclusive)
-        category: Exact category match, e.g. "groceries", "eating_out", "transport"
+        category: Whole category, any case, e.g. "groceries", "eating_out",
+            "transport", or "(uncategorised)"
         merchant: Merchant name search (case-insensitive, partial match)
-        limit: Max results (default 50)
+        limit: Max results (default 50), newest first. `total_matches` counts
+            every match, so a larger one means some were left out
     """
     if since is not None:
         since = parse_day(since, "since")
@@ -557,7 +585,10 @@ async def monzo_list_transactions(
                 conditions.append("created < ?")
                 params.append(before)
             if category:
-                conditions.append("category = ?")
+                unknown = unknown_category_error(db, category)
+                if unknown:
+                    return format_response(unknown)
+                conditions.append(CATEGORY_MATCHES)
                 params.append(category)
             if merchant:
                 conditions.append("merchant_name LIKE ?")
@@ -578,7 +609,7 @@ async def monzo_search_transactions(
     account_type: AccountType | None = None,
     since: str | None = None,
     before: str | None = None,
-    limit: int = 30,
+    limit: Limit = 30,
 ) -> str:
     """Search cached transactions by merchant, counterparty (payee), description, or notes.
 
@@ -598,7 +629,8 @@ async def monzo_search_transactions(
         account_type: "personal" or "joint" (default: all)
         since: Start date, e.g. "2026-01-01" (inclusive)
         before: End date, e.g. "2026-02-01" (exclusive)
-        limit: Max results (default 30)
+        limit: Max results (default 30), newest first. `total_matches` counts
+            every match, so a larger one means some were left out
     """
     if since is not None:
         since = parse_day(since, "since")
