@@ -7,6 +7,7 @@ clock the test moves.
 
 import asyncio
 import json
+import sqlite3
 from datetime import datetime, timedelta, timezone
 from urllib.parse import parse_qs, urlparse
 
@@ -146,13 +147,11 @@ class TestARoutineSyncRereadsWhatMonzoStillServes:
             "2026-03-19T14:30:00Z",
         ]
 
-    def test_a_hole_left_by_a_late_since_is_filled(self, monzo):
-        monzo.add("old", 40)
+    def test_a_hole_left_by_an_earlier_version_is_filled(self, monzo):
+        for txn_id, days_ago in (("old", 40), ("missed", 20), ("recent", 3)):
+            monzo.add(txn_id, days_ago)
         call("monzo_sync")
-        monzo.add("missed", 20)
-        monzo.add("recent", 3)
-        call("monzo_sync", since=monzo.ago(5)[:10])
-        assert "tx_missed" not in cached_ids()
+        query("DELETE FROM monzo_transactions WHERE id = 'tx_missed'")
         self._next_day(monzo)
         assert "tx_missed" in cached_ids()
 
@@ -204,6 +203,207 @@ class TestTheStartActuallyUsed:
 
     def test_a_routine_sync_does_not_report_its_start(self, monzo):
         assert "since_used" not in call("monzo_sync")["details"][0]
+
+
+def coverage(account="acc_p"):
+    rows = query("SELECT covered_from, covered_to FROM coverage WHERE account_id = ?", account)
+    return rows[0] if rows else None
+
+
+class TestCoverage:
+    """The stretch of each account's history that was read from end to end."""
+
+    NOW = "2026-06-15T14:30:00Z"
+    TOMORROW = "2026-06-16T14:30:00Z"
+    DAY_89 = "2026-03-18T14:30:00Z"
+
+    def _sync_ok_then_deep(self, monzo):
+        monzo.refuse_after = 400
+        call("monzo_sync")
+        monzo.refuse_after = 90
+        monzo.now += timedelta(days=1)
+
+    def test_a_first_sync_covers_from_its_start(self, monzo):
+        call("monzo_sync")
+        assert coverage() == (self.DAY_89, self.NOW)
+
+    def test_a_start_inside_the_covered_stretch_extends_it(self, monzo):
+        self._sync_ok_then_deep(monzo)
+        call("monzo_sync")
+        assert coverage() == ("2025-07-15T00:00:00Z", self.TOMORROW)
+
+    def test_a_start_before_the_covered_stretch_moves_it_back(self, monzo):
+        call("monzo_sync")
+        monzo.refuse_after = 400
+        call("monzo_sync")
+        assert coverage() == ("2025-07-15T00:00:00Z", self.NOW)
+
+    def test_a_real_gap_replaces_it_and_is_reported(self, monzo):
+        monzo.accounts.append(dict(JOINT))
+        monzo.add("older", 60)
+        old = monzo.add("old", 40)
+        monzo.add("joint", 20, account="acc_j")
+        call("monzo_sync")
+        monzo.now += timedelta(days=100)
+        detail = call("monzo_sync", since="2026-09-20")["details"][0]
+        assert coverage() == ("2026-06-26T14:30:00Z", "2026-09-23T14:30:00Z")
+        assert detail["gap"] == {"after": old["created"], "before": "2026-06-26T14:30:00Z"}
+        assert detail["since_used"] == "2026-06-26T14:30:00Z"
+
+    def test_a_late_since_starts_where_the_last_read_ended(self, monzo):
+        monzo.add("deep", 300)
+        self._sync_ok_then_deep(monzo)
+        monzo.add("between", 0, created="2026-06-15T18:00:00.000Z")
+        detail = call("monzo_sync", since="2026-06-16")["details"][0]
+        assert detail["since_used"] == self.NOW
+        assert "tx_between" in cached_ids()
+        assert coverage() == ("2025-07-15T00:00:00Z", self.TOMORROW)
+        monzo.now += timedelta(days=1)
+        assert "gap" not in call("monzo_sync")["details"][0]
+        assert "warning" not in call("monzo_list_transactions", since="2025-08-01")
+
+    def test_a_late_since_as_the_first_sync_after_an_upgrade_keeps_the_history(self, monzo):
+        oldest = monzo.add("oldest", 300)
+        newest = monzo.add("newest", 20)
+        self._sync_ok_then_deep(monzo)
+        query("DELETE FROM coverage")
+        detail = call("monzo_sync", since="2026-06-14")["details"][0]
+        assert detail["since_used"] == newest["created"]
+        assert "gap" not in detail
+        assert coverage() == (oldest["created"], self.TOMORROW)
+
+    def test_what_arrives_during_a_run_is_not_counted_as_read(self, monzo):
+        def an_hour_passes(path):
+            monzo.now += timedelta(hours=1)
+
+        monzo.fail = an_hour_passes
+        call("monzo_sync")
+        assert coverage()[1] == self.NOW
+
+    @pytest.mark.parametrize(
+        "opened, covered_from",
+        [
+            ("2026-01-10T09:00:00.000Z", ""),
+            ("2026-01-01T09:00:00.000Z", "2026-01-14T09:00:00.000Z"),
+        ],
+    )
+    def test_a_cache_reaching_back_to_the_opening_is_seeded_whole(
+        self, monzo, opened, covered_from
+    ):
+        monzo.accounts[0]["created"] = opened
+        monzo.add("first", 0, created="2026-01-14T09:00:00.000Z")
+        monzo.add("recent", 5)
+        self._sync_ok_then_deep(monzo)
+        query("DELETE FROM coverage")
+        call("monzo_sync")
+        assert coverage()[0] == covered_from
+
+    def test_a_start_at_the_very_edge_touches_the_stretch(self, monzo):
+        call("monzo_sync")
+        monzo.now += timedelta(days=1)
+        call("monzo_sync", since=self.NOW)
+        assert coverage() == (self.DAY_89, self.TOMORROW)
+        monzo.accounts[0]["created"] = self.DAY_89
+        call("monzo_sync")
+        assert coverage() == ("", self.TOMORROW)
+
+    def test_the_gap_goes_once_a_sync_has_read_across_it(self, monzo):
+        monzo.add("old", 40)
+        call("monzo_sync")
+        monzo.now += timedelta(days=100)
+        assert "gap" in call("monzo_sync")["details"][0]
+        monzo.refuse_after = 400
+        assert "gap" not in call("monzo_sync")["details"][0]
+
+    def test_an_automatic_sync_that_leaves_a_gap_is_reported_by_the_next(self, monzo):
+        monzo.add("old", 5)
+        call("monzo_sync")
+        monzo.now += timedelta(days=100)
+        call("monzo_list_transactions")
+        assert "gap" in call("monzo_sync")["details"][0]
+
+    @pytest.mark.parametrize("error", [NETWORK, MonzoSCAError("SCA required")])
+    def test_paging_that_stops_early_covers_nothing(self, monzo, error):
+        self._sync_ok_then_deep(monzo)
+        before = coverage()
+        for i in range(100):
+            monzo.add(f"{i:03}", 80 - i / 2)
+        monzo.fail = lambda path: error if "since=tx_" in path else None
+        call("monzo_sync")
+        assert coverage() == before
+
+    def test_a_cache_from_an_earlier_version_starts_from_its_own_rows(self, monzo):
+        oldest = monzo.add("oldest", 300)
+        monzo.add("newest", 2)
+        self._sync_ok_then_deep(monzo)
+        query("DROP TABLE coverage")
+        db._schema_initialized = False
+        call("monzo_sync")
+        assert coverage() == (oldest["created"], self.TOMORROW)
+
+    def test_a_closed_account_is_not_seeded(self, monzo):
+        # Nothing will read it again, so a warning about it could never be cleared.
+        monzo.accounts = [dict(PERSONAL), dict(JOINT)]
+        monzo.add("closing", 5, account="acc_j")
+        call("monzo_sync")
+        query("DELETE FROM coverage")
+        monzo.accounts[1]["closed"] = True
+        call("monzo_sync")
+        assert coverage("acc_j") is None
+        assert coverage("acc_p") is not None
+
+    def test_an_old_cache_that_stopped_syncing_shows_its_gap(self, monzo):
+        newest = monzo.add("newest", 100)
+        self._sync_ok_then_deep(monzo)
+        query("DELETE FROM coverage")
+        detail = call("monzo_sync")["details"][0]
+        assert coverage() == ("2026-03-19T14:30:00Z", self.TOMORROW)
+        assert detail["gap"] == {"after": newest["created"], "before": "2026-03-19T14:30:00Z"}
+
+    def test_two_interrupted_syncs_are_not_taken_for_one_stretch(self, monzo):
+        for i in range(330):
+            monzo.add(f"{i:03}", 330 - i)
+        monzo.refuse_after = 400
+        monzo.fail = lambda path: NETWORK if "since=tx_" in path else None
+        call("monzo_sync")  # 330 to 231 days back
+        monzo.refuse_after = 90
+        call("monzo_sync")  # 89 days back
+        monzo.fail = lambda path: None
+        assert "gap" in call("monzo_sync")["details"][0]
+
+    def test_a_start_before_the_account_opened_covers_it_from_the_beginning(self, monzo):
+        monzo.accounts[0]["created"] = monzo.ago(60)
+        call("monzo_sync")
+        assert coverage() == ("", self.NOW)
+
+    def test_a_start_after_the_account_opened_does_not(self, monzo):
+        monzo.accounts[0]["created"] = monzo.ago(200)
+        call("monzo_sync")
+        assert coverage() == (self.DAY_89, self.NOW)
+
+    def test_a_since_in_the_future_is_not_recorded(self, monzo):
+        call("monzo_sync", since="2027-01-01")
+        assert coverage() is None
+        call("monzo_sync")
+        call("monzo_sync", since="2027-01-01")
+        assert coverage() == (self.DAY_89, self.NOW)
+
+    def test_the_cache_is_not_locked_while_monzo_answers(self, monzo):
+        monzo.accounts.append({"id": "acc_r", "type": "uk_rewards"})
+        monzo.add("old", 5)
+        call("monzo_sync")
+        query("DELETE FROM coverage")
+        waiting = []
+
+        def write_elsewhere(path):
+            if path.startswith("/balance"):
+                other = sqlite3.connect(db.DB_PATH, timeout=0)
+                waiting.append(other.execute("BEGIN IMMEDIATE"))
+                other.close()
+
+        monzo.fail = write_elsewhere
+        assert "balance_error" not in call("monzo_sync")["details"][0]
+        assert waiting
 
 
 class TestAnAbortedRunLeavesNoDuplicates:

@@ -152,7 +152,9 @@ Monzo's Strong Customer Authentication (SCA) limits transaction history access:
 
 The local SQLite cache preserves all synced transactions permanently, so run `monzo_sync` promptly after `monzo-mcp auth`.
 
-To backfill a specific range, pass `since` to `monzo_sync` - an ISO date (`2026-01-01`) or datetime (`2026-01-01T14:30:00Z`). Within the last 90 days this works at any time. Reaching further back only works inside the SCA window. If Monzo refuses the date, the sync fetches what it can, and `since_used` in the result says where it started.
+To backfill a specific range, pass `since` to `monzo_sync` - an ISO date (`2026-01-01`) or datetime (`2026-01-01T14:30:00Z`). Within the last 90 days this works at any time. Reaching further back only works inside the SCA window. If Monzo refuses the date, the sync fetches what it can. If the date is later than your last sync, it starts from that sync, so no days are skipped. In both cases `since_used` in the result says where it started.
+
+A `gap` in the result marks days the cache never read, for example after months without a sync. Transactions from those days may be missing. To fill it, run `monzo-mcp auth` and call `monzo_sync` within the SCA window.
 
 Every sync reads the last 89 days again. A pending payment that settles for a different amount is corrected then. Older cached transactions change only when a sync inside the SCA window reaches them. The same goes for fields added in newer versions, such as payee details on bank transfers.
 

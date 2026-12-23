@@ -7,7 +7,15 @@ import anyio
 
 from .. import api
 from ..api import MonzoAPIError, MonzoAuthError, MonzoSCAError
-from ..db import get_db, get_last_sync_attempt, log_sync, save_balance
+from ..db import (
+    coverage_gap,
+    get_db,
+    get_last_sync_attempt,
+    log_sync,
+    record_coverage,
+    save_balance,
+    seed_coverage,
+)
 from ..helpers import (
     ACCOUNT_TYPES,
     AccountType,
@@ -149,9 +157,10 @@ def run_sync(account_type: str | None = None, since: str | None = None) -> dict:
     Args:
         account_type: "personal", "joint", or None to sync both
         since: Optional ISO date ("2026-01-01") or datetime ("2026-01-01T14:30:00Z")
-            to start from instead. It is passed to the Monzo API as it is, not
-            gated client-side. Where Monzo refuses it, the result names the start
-            used as `since_used`.
+            to start from instead. A later one than the end of the last read starts
+            there, so that no hole is left. Where the start used is another one,
+            because of that or because Monzo refused it, the result names it as
+            `since_used`.
     """
     since_override = None
     if since is not None:
@@ -187,6 +196,8 @@ def run_sync(account_type: str | None = None, since: str | None = None) -> dict:
         for acct in accounts:
             if acct.get("type") == "uk_rewards":
                 db.execute("DELETE FROM monzo_transactions WHERE account_id = ?", (acct["id"],))
+            elif acct.get("type") in ACCOUNT_TYPES and not acct.get("closed"):
+                seed_coverage(db, acct["id"], ACCOUNT_TYPES[acct["type"]], acct.get("created"))
         removed = _commit_without_duplicate_holds(db)
 
         for acct in accounts:
@@ -237,6 +248,12 @@ def run_sync(account_type: str | None = None, since: str | None = None) -> dict:
 
             deepest = (run_start - timedelta(days=335)).strftime("%Y-%m-%dT00:00:00Z")
             asked = since_override or deepest
+            covered = db.execute(
+                "SELECT covered_to FROM coverage WHERE account_id = ?", (acct_id,)
+            ).fetchone()
+            # A later start would leave a hole between the two reads.
+            if covered and covered[0] < asked:
+                asked = covered[0]
             stored = set()
             try:
                 for start in [asked, deepest] if asked < deepest else [asked]:
@@ -270,6 +287,9 @@ def run_sync(account_type: str | None = None, since: str | None = None) -> dict:
                 if since_override and start != since_override:
                     detail["since_used"] = start
                 _store_from(db, acct_id, atype, txns, stored, removed)
+                end = run_start.strftime("%Y-%m-%dT%H:%M:%SZ")
+                if start <= end:
+                    record_coverage(db, acct_id, atype, start, end, acct.get("created"))
             except MonzoSCAError:
                 detail["sca_note"] = SCA_REQUIRED_NOTE
             except MonzoAPIError as e:
@@ -285,6 +305,9 @@ def run_sync(account_type: str | None = None, since: str | None = None) -> dict:
             ).fetchone()[0]
             detail["transactions_upserted"] = len(stored)
             detail["total_in_db"] = total_in_db
+            gap = coverage_gap(db, acct_id)
+            if gap:
+                detail["gap"] = gap
             accounts_synced += 1
             sync_details.append(detail)
 
@@ -382,8 +405,13 @@ async def monzo_sync(account_type: AccountType | None = None, since: str | None 
         account_type: "personal", "joint", or None to sync both
         since: Optional ISO date ("2026-01-01") or datetime ("2026-01-01T14:30:00Z")
             to start from instead. Reaching beyond ~90 days only works inside the
-            post-auth SCA window. If Monzo refuses it, `since_used` in the result
-            is the start used.
+            post-auth SCA window.
+
+    Per account, the result may carry `since_used`, the start used instead of
+    `since`: earlier, to leave no hole after the last sync, or later, when Monzo
+    refused it. It may also carry `gap`, a stretch of history that was never read, so
+    transactions made then may be missing. A sync inside the SCA window
+    reads back 11 months and can fill it.
     """
     result = await anyio.to_thread.run_sync(lambda: run_sync(account_type, since))
     return format_response(result)

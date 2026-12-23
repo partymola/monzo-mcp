@@ -46,6 +46,13 @@ CREATE TABLE IF NOT EXISTS sync_log (
     notes TEXT,
     account_type TEXT
 );
+
+CREATE TABLE IF NOT EXISTS coverage (
+    account_id TEXT PRIMARY KEY,
+    account_type TEXT,
+    covered_from TEXT,
+    covered_to TEXT
+);
 """
 
 _schema_initialized = False
@@ -129,6 +136,60 @@ def log_sync(
         (datetime.now(timezone.utc).isoformat(), status, records_added, notes, account_type),
     )
     db.commit()
+
+
+def seed_coverage(
+    db: sqlite3.Connection, account_id: str, account_type: str, opened: str | None
+) -> None:
+    """Take an account's oldest and newest rows as its coverage, if it has none yet.
+
+    An oldest row within a week of `opened` counts as the beginning: a new
+    account is often not used at once.
+    """
+    db.execute(
+        "INSERT OR IGNORE INTO coverage (account_id, account_type, covered_from, covered_to) "
+        "SELECT account_id, ?, "
+        "CASE WHEN JULIANDAY(MIN(created)) - JULIANDAY(?) < 7 THEN '' ELSE MIN(created) END, "
+        "MAX(created) FROM monzo_transactions WHERE account_id = ? GROUP BY account_id",
+        (account_type, opened, account_id),
+    )
+
+
+def record_coverage(
+    db: sqlite3.Connection,
+    account_id: str,
+    account_type: str,
+    start: str,
+    end: str,
+    opened: str | None,
+) -> None:
+    """Record that an account was read in full from `start` to `end`.
+
+    An empty `covered_from` means from the beginning: nothing precedes `opened`.
+    """
+    row = db.execute(
+        "SELECT covered_from, covered_to FROM coverage WHERE account_id = ?", (account_id,)
+    ).fetchone()
+    if row and start <= row[1]:
+        start = min(start, row[0])
+    if opened and start <= opened:
+        start = ""
+    db.execute(
+        "INSERT OR REPLACE INTO coverage (account_id, account_type, covered_from, covered_to) "
+        "VALUES (?, ?, ?, ?)",
+        (account_id, account_type, start, end),
+    )
+    db.commit()
+
+
+def coverage_gap(db: sqlite3.Connection, account_id: str) -> dict | None:
+    """The stretch before an account's coverage, back to the last row cached before it."""
+    after, before = db.execute(
+        "SELECT MAX(t.created), c.covered_from FROM coverage c JOIN monzo_transactions t "
+        "ON t.account_id = c.account_id AND t.created < c.covered_from WHERE c.account_id = ?",
+        (account_id,),
+    ).fetchone()
+    return {"after": after, "before": before} if after else None
 
 
 def get_last_sync_attempt(db: sqlite3.Connection) -> str | None:
