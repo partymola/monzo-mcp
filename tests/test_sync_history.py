@@ -406,6 +406,172 @@ class TestCoverage:
         assert waiting
 
 
+READERS = [
+    ("monzo_list_transactions", {}),
+    ("monzo_search_transactions", {"query": "coffee"}),
+    ("monzo_spending", {}),
+    ("monzo_spending", {"detail": True}),
+    ("monzo_spending", {"month": "2026-06", "category": "eating_out"}),
+]
+
+
+@pytest.mark.parametrize("tool, args", READERS)
+class TestEveryCacheReadingToolSaysHowFreshItIs:
+    def _cached_then_next_day(self, monzo):
+        monzo.add("old", 5)
+        call("monzo_sync")
+        monzo.now += timedelta(days=1)
+
+    def test_a_clean_sync_is_reported_without_a_warning(self, monzo, tool, args):
+        self._cached_then_next_day(monzo)
+        result = call(tool, **args)
+        assert result["last_sync"] == {"time": "2026-06-16T14:30:00+00:00", "status": "ok"}
+        assert "warning" not in result
+
+    @pytest.mark.parametrize(
+        "error, status, says",
+        [
+            (NETWORK, "error", "Run monzo_sync to retry"),
+            (MonzoAuthError("Access token invalid."), "auth_error", "credentials were refused"),
+            (MonzoSCAError("SCA required"), "sca_required", "approved in the Monzo app"),
+        ],
+    )
+    def test_a_sync_that_was_not_clean_warns(self, monzo, tool, args, error, status, says):
+        self._cached_then_next_day(monzo)
+        monzo.fail = lambda path: error if path.startswith("/transactions") else None
+        result = call(tool, **args)
+        assert result["last_sync"]["status"] == status
+        assert says in result["warning"]
+
+    def test_an_empty_answer_carries_it_too(self, monzo, tool, args):
+        self._cached_then_next_day(monzo)
+        monzo.accounts.append(dict(JOINT))
+        monzo.fail = lambda path: NETWORK if "transactions?account_id=acc_j" in path else None
+        result = call(tool, **args, account_type="joint")
+        assert "Run monzo_sync to retry" in result["warning"]
+
+
+class TestTheWarningIsAboutTheAccountsAskedFor:
+    def _joint_fails(self, monzo, error=NETWORK):
+        monzo.accounts = [dict(PERSONAL), dict(JOINT)]
+        monzo.add("one", 5)
+        monzo.fail = lambda path: error if "transactions?account_id=acc_j" in path else None
+        call("monzo_sync")
+
+    @pytest.mark.parametrize("error", [NETWORK, MonzoSCAError("SCA required")])
+    def test_one_account_failing_warns_for_it_and_for_all_but_not_the_other(self, monzo, error):
+        self._joint_fails(monzo, error)
+        personal = call("monzo_list_transactions", account_type="personal")
+        assert "warning" not in personal
+        assert personal["last_sync"]["status"] == "ok"
+        assert "warning" in call("monzo_list_transactions", account_type="joint")
+        assert "warning" in call("monzo_list_transactions")
+
+    def test_a_clean_sync_of_that_account_clears_it(self, monzo):
+        self._joint_fails(monzo)
+        monzo.fail = lambda path: None
+        call("monzo_sync", account_type="joint")
+        assert "warning" not in call("monzo_list_transactions")
+
+    def test_it_clears_it_after_a_run_that_stopped_at_that_account(self, monzo):
+        self._joint_fails(monzo)
+        monzo.fail = lambda path: MonzoAuthError("no") if "account_id=acc_j" in path else None
+        with pytest.raises(Exception, match="no"):
+            call("monzo_sync")
+        assert "warning" not in call("monzo_list_transactions", account_type="personal")
+        assert "warning" in call("monzo_list_transactions")
+        monzo.fail = lambda path: None
+        call("monzo_sync", account_type="joint")
+        assert "warning" not in call("monzo_list_transactions")
+
+    def test_it_clears_it_for_a_login_with_no_other_account(self, monzo):
+        monzo.accounts += [dict(JOINT, closed=True), {"id": "acc_r", "type": "uk_rewards"}]
+        monzo.add("one", 5)
+        call("monzo_sync")
+        monzo.fail = lambda path: MonzoAuthError("no")
+        with pytest.raises(Exception, match="no"):
+            call("monzo_sync")
+        assert "warning" in call("monzo_list_transactions")
+        monzo.fail = lambda path: None
+        call("monzo_sync", account_type="personal")
+        assert "warning" not in call("monzo_list_transactions")
+
+    def test_an_account_a_stopped_run_never_reached_still_warns(self, monzo):
+        monzo.accounts.append(dict(JOINT))
+        monzo.add("one", 5)
+        call("monzo_sync")
+        monzo.fail = lambda path: MonzoAuthError("no") if "/transactions" in path else None
+        with pytest.raises(Exception, match="no"):
+            call("monzo_sync")
+        monzo.fail = lambda path: None
+        call("monzo_sync", account_type="personal")
+        assert "warning" in call("monzo_list_transactions")
+
+    def test_a_clean_sync_of_the_other_account_does_not(self, monzo):
+        self._joint_fails(monzo)
+        call("monzo_sync", account_type="personal")
+        assert "warning" in call("monzo_list_transactions", account_type="joint")
+        assert "warning" in call("monzo_list_transactions")
+
+    def test_the_older_of_two_clean_syncs_is_the_one_reported(self, monzo):
+        monzo.accounts.append(dict(JOINT))
+        monzo.add("one", 5)
+        call("monzo_sync")
+        monzo.now += timedelta(hours=2)
+        call("monzo_sync", account_type="personal")
+        assert call("monzo_list_transactions")["last_sync"]["time"] == "2026-06-15T14:30:00+00:00"
+
+
+class TestAPeriodThatStartsBeforeTheCoverageWarns:
+    """Coverage starts at 2026-03-18T14:30:00Z here."""
+
+    SAYS = "complete only from 2026-03-18"
+
+    @pytest.fixture(autouse=True)
+    def _synced(self, monzo):
+        monzo.add("one", 5)
+        call("monzo_sync")
+
+    @pytest.mark.parametrize("tool", ["monzo_list_transactions", "monzo_search_transactions"])
+    @pytest.mark.parametrize(
+        "period, warns",
+        [
+            ({"since": "2026-03-18"}, True),
+            ({"since": "2026-03-19"}, False),
+            ({"before": "2026-01-01"}, True),
+            ({"before": "2026-06-01"}, False),
+            ({"since": "2026-06-01", "before": "2026-06-10"}, False),
+            ({}, False),
+        ],
+    )
+    def test_the_listing_tools(self, monzo, tool, period, warns):
+        args = {"query": "coffee"} if "search" in tool else {}
+        assert (self.SAYS in call(tool, **args, **period).get("warning", "")) is warns
+
+    @pytest.mark.parametrize("month, warns", [("2026-03", True), ("2026-04", False)])
+    def test_spending(self, monzo, month, warns):
+        assert (self.SAYS in call("monzo_spending", month=month).get("warning", "")) is warns
+
+    def test_a_start_at_the_very_beginning_of_the_coverage_is_covered(self, monzo):
+        query("UPDATE coverage SET covered_from = '2026-03-18T00:00:00Z'")
+        assert "warning" not in call("monzo_list_transactions", since="2026-03-18")
+
+    def test_only_the_account_asked_for_counts(self, monzo):
+        monzo.accounts.append(dict(JOINT, created="2026-03-20T00:00:00Z"))
+        call("monzo_sync")
+        assert "warning" not in call(
+            "monzo_list_transactions", since="2026-01-01", account_type="joint"
+        )
+        assert "warning" in call("monzo_list_transactions", since="2026-01-01")
+
+    def test_both_reasons_share_one_warning(self, monzo):
+        monzo.now += timedelta(days=1)
+        monzo.fail = lambda path: NETWORK
+        warning = call("monzo_list_transactions", since="2026-01-01")["warning"]
+        assert "Run monzo_sync to retry" in warning
+        assert self.SAYS in warning
+
+
 class TestAnAbortedRunLeavesNoDuplicates:
     """A hold and its settled twin count the same purchase twice."""
 

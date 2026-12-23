@@ -137,7 +137,7 @@ class TestAccountEcho(unittest.TestCase):
         result = _call(
             transaction_tools.monzo_search_transactions, db, query="zzz", account_type="joint"
         )
-        self.assertEqual(result, {"account_type": "joint", "transactions": []})
+        self.assertEqual(result, {"account_type": "joint", "transactions": [], "last_sync": None})
 
 
 class TestListCounterparty(unittest.TestCase):

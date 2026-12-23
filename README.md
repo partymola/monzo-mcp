@@ -31,6 +31,8 @@ Unlike other Monzo MCP implementations that use raw bearer tokens (which expire 
 | `monzo_search_transactions` | Search by merchant/payee/description/notes | Local cache (auto-syncs if stale) |
 | `monzo_spending` | Spending analysis with category breakdown | Local cache (auto-syncs if stale) |
 
+The three cache-reading tools say when the cache was last synced, under `last_sync`. They add a `warning` when transactions may be missing. That happens when the last sync failed, or when you ask about dates before the cached history is complete.
+
 ## Prerequisites
 
 - Python 3.13+ (tested in CI on 3.13, 3.14 and 3.15 on Linux and Windows, and on 3.15 on Intel macOS)

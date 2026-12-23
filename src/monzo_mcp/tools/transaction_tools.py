@@ -34,6 +34,21 @@ SCA_REQUIRED_NOTE = "SCA required - approve in Monzo app"
 SCA_REQUIRED_MARK = "sca_required"
 
 
+def _clean_mark(account_type: str) -> str:
+    """In the notes of a run that was not clean, for each account type that was."""
+    return f"clean={account_type}"
+
+
+def _clean_marks(sync_details: list[dict]) -> str:
+    return "".join(
+        f", {_clean_mark(d['account_type'])}"
+        for d in sync_details
+        if "account_type" in d
+        and not d.get("transactions_error")
+        and d.get("sca_note") != SCA_REQUIRED_NOTE
+    )
+
+
 def _format_transaction(row) -> dict:
     """Format a DB row as a transaction dict with amounts in pounds."""
     result = {
@@ -175,6 +190,7 @@ def run_sync(account_type: str | None = None, since: str | None = None) -> dict:
             }
 
     run_start = datetime.now(timezone.utc)
+    sync_details = []
     db = get_db()
     try:
         # Opened before the first API call, not after it: /accounts is where a
@@ -186,9 +202,13 @@ def run_sync(account_type: str | None = None, since: str | None = None) -> dict:
             log_sync(db, "error", 0, "no accounts", account_type)
             return {"error": "No Monzo accounts found"}
 
+        # Limited to the only account there is, a run has covered them all.
+        open_types = {ACCOUNT_TYPES.get(a.get("type")) for a in accounts if not a.get("closed")}
+        if not open_types - {None, account_type}:
+            account_type = None
+
         total_added = 0
         accounts_synced = 0
-        sync_details = []
 
         # A rewards account pays its balance out to the current account, so
         # rows cached from it double-count as spending. Its own pass, because
@@ -314,10 +334,13 @@ def run_sync(account_type: str | None = None, since: str | None = None) -> dict:
         # An SCA refusal is deliberately not a failure: only the user
         # approving in the Monzo app changes the outcome.
         failed = [d for d in sync_details if d.get("transactions_error")]
+        refused = [d for d in sync_details if d.get("sca_note") == SCA_REQUIRED_NOTE]
         status = "error" if failed else "ok"
         notes = f"accounts={accounts_synced}, dupes_removed={len(removed)}"
-        if any(d.get("sca_note") == SCA_REQUIRED_NOTE for d in sync_details):
+        if refused:
             notes += f", {SCA_REQUIRED_MARK}"
+        if failed or refused:
+            notes += _clean_marks(sync_details)
         log_sync(db, status, total_added, notes, account_type)
 
         return {
@@ -334,7 +357,8 @@ def run_sync(account_type: str | None = None, since: str | None = None) -> dict:
         try:
             # log_sync commits, which would keep part of a page it could not store.
             db.rollback()
-            log_sync(db, status, 0, f"unexpected {type(e).__name__}", account_type)
+            notes = f"unexpected {type(e).__name__}{_clean_marks(sync_details)}"
+            log_sync(db, status, 0, notes, account_type)
         except Exception:
             logger.error("Could not record a failed sync")
         raise
@@ -342,30 +366,74 @@ def run_sync(account_type: str | None = None, since: str | None = None) -> dict:
         db.close()
 
 
-def no_transactions_error(db) -> dict:
-    """The answer to an empty cache, saying why from the last sync's row.
+def _outcome(status: str, notes: str | None) -> str:
+    """How a sync ended, telling an SCA refusal, which is logged ok, from a clean run."""
+    return "sca_required" if status == "ok" and SCA_REQUIRED_MARK in (notes or "") else status
 
-    Only credentials that were refused or cannot be used, or an SCA refusal,
-    send the user to `monzo-mcp auth`, which replaces credentials that may
-    still work.
-    """
+
+# Only credentials that were refused or cannot be used, or an SCA refusal, send
+# the user to `monzo-mcp auth`, which replaces credentials that may still work.
+NOT_CLEAN = {
+    "auth_error": (
+        "The stored credentials were refused or cannot be used. "
+        "Run monzo-mcp auth, then monzo_sync."
+    ),
+    "sca_required": (
+        "Monzo needs the login approved in the Monzo app. Run monzo-mcp auth, "
+        "approve it in the app within 5 minutes, then run monzo_sync."
+    ),
+    "error": "The last sync failed. Run monzo_sync to retry and see why.",
+}
+
+
+def no_transactions_error(db) -> dict:
+    """The answer to an empty cache, saying why from the last sync's row."""
     row = db.execute("SELECT status, notes FROM sync_log ORDER BY id DESC LIMIT 1").fetchone()
-    status = row[0] if row else None
-    if status == "ok" and SCA_REQUIRED_MARK in (row[1] or ""):
-        status = "sca_required"
-    reason = {
-        "auth_error": (
-            "The stored credentials were refused or cannot be used. "
-            "Run monzo-mcp auth, then monzo_sync."
-        ),
-        "sca_required": (
-            "Monzo needs the login approved in the Monzo app. Run monzo-mcp auth, "
-            "approve it in the app within 5 minutes, then run monzo_sync."
-        ),
-        "error": "The last sync failed. Run monzo_sync to retry and see why.",
-        "ok": "The last sync found none.",
-    }.get(status, "No sync has run yet. Run monzo_sync.")
+    if row is None:
+        reason = "No sync has run yet. Run monzo_sync."
+    else:
+        reason = NOT_CLEAN.get(_outcome(*row), "The last sync found none.")
     return {"error": f"No transaction data available. {reason}"}
+
+
+def _last_sync(db, account_type: str) -> dict | None:
+    """The last sync that covered an account type, and how it ended for that type."""
+    row = db.execute(
+        "SELECT synced_at, status, notes FROM sync_log "
+        "WHERE account_type IS NULL OR account_type = ? ORDER BY id DESC LIMIT 1",
+        (account_type,),
+    ).fetchone()
+    if row is None:
+        return None
+    clean = _clean_mark(account_type) in (row[2] or "")
+    return {"time": row[0], "status": "ok" if clean else _outcome(row[1], row[2])}
+
+
+def cache_status(db, account_type: str | None, start: str | None) -> dict:
+    """`last_sync`, and a `warning` where the cache may be missing transactions.
+
+    With no account type, the last sync is the least good of the accounts'.
+    `start` is the day the period asked for begins, or None for no period.
+    """
+    types = [account_type] if account_type else ACCOUNT_TYPES.values()
+    syncs = [sync for sync in (_last_sync(db, t) for t in types) if sync]
+    last = min(syncs, key=lambda s: (s["status"] == "ok", s["time"]), default=None)
+    warnings = []
+    if last and last["status"] in NOT_CLEAN:
+        warnings.append(f"Recent transactions may be missing. {NOT_CLEAN[last['status']]}")
+    covered_from = db.execute(
+        "SELECT MAX(covered_from) FROM coverage WHERE ? IS NULL OR account_type = ?",
+        (account_type, account_type),
+    ).fetchone()[0]
+    if start and covered_from and covered_from > f"{start}T00:00:00Z":
+        warnings.append(
+            f"The cache is complete only from {covered_from}, "
+            "so earlier transactions may be missing."
+        )
+    status = {"last_sync": last}
+    if warnings:
+        status["warning"] = " ".join(warnings)
+    return status
 
 
 def auto_sync_if_stale() -> None:
@@ -417,6 +485,21 @@ async def monzo_sync(account_type: AccountType | None = None, since: str | None 
     return format_response(result)
 
 
+def _list_response(db, where, params, limit, account_type, start) -> str:
+    """The newest rows matching `where`, as the listing and search tools return them."""
+    rows = db.execute(
+        f"SELECT * FROM monzo_transactions WHERE {where} ORDER BY created DESC LIMIT ?",
+        [*params, limit],
+    ).fetchall()
+    return format_response(
+        {
+            "account_type": account_type,
+            "transactions": [_format_transaction(r) for r in rows],
+            **cache_status(db, account_type, start),
+        }
+    )
+
+
 @mcp.tool(structured_output=False)
 @require_auth
 async def monzo_list_transactions(
@@ -436,7 +519,9 @@ async def monzo_list_transactions(
     name and, where the scheme provides them, sort code and account number.
 
     Returns `{"account_type": ..., "transactions": [...]}`, where account_type
-    echoes the filter applied and is null when unfiltered.
+    echoes the filter applied and is null when unfiltered. `last_sync` says when
+    the cache was last synced and how that ended. A `warning` means
+    transactions may be missing, and says why: pass it on with the answer.
 
     Args:
         account_type: "personal" or "joint" (default: all)
@@ -479,18 +564,7 @@ async def monzo_list_transactions(
                 params.append(f"%{merchant}%")
 
             where = " AND ".join(conditions) if conditions else "1=1"
-            params.append(limit)
-
-            rows = db.execute(
-                f"SELECT * FROM monzo_transactions WHERE {where} ORDER BY created DESC LIMIT ?",
-                params,
-            ).fetchall()
-            return format_response(
-                {
-                    "account_type": account_type,
-                    "transactions": [_format_transaction(r) for r in rows],
-                }
-            )
+            return _list_response(db, where, params, limit, account_type, since or before)
         finally:
             db.close()
 
@@ -515,7 +589,9 @@ async def monzo_search_transactions(
     (faster payments, p2p, bacs) by payee name.
 
     Returns `{"account_type": ..., "transactions": [...]}`, where account_type
-    echoes the filter applied and is null when unfiltered.
+    echoes the filter applied and is null when unfiltered. `last_sync` says when
+    the cache was last synced and how that ended. A `warning` means
+    transactions may be missing, and says why: pass it on with the answer.
 
     Args:
         query: Search term
@@ -554,18 +630,7 @@ async def monzo_search_transactions(
                 params.append(before)
 
             where = " AND ".join(conditions)
-            params.append(limit)
-
-            rows = db.execute(
-                f"SELECT * FROM monzo_transactions WHERE {where} ORDER BY created DESC LIMIT ?",
-                params,
-            ).fetchall()
-            return format_response(
-                {
-                    "account_type": account_type,
-                    "transactions": [_format_transaction(r) for r in rows],
-                }
-            )
+            return _list_response(db, where, params, limit, account_type, since or before)
         finally:
             db.close()
 

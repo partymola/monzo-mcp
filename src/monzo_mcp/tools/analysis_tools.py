@@ -7,7 +7,7 @@ import anyio
 from ..db import get_db
 from ..helpers import AccountType, format_response, parse_month, pence_to_pounds, require_auth
 from ..mcp_instance import mcp
-from .transaction_tools import auto_sync_if_stale, no_transactions_error
+from .transaction_tools import auto_sync_if_stale, cache_status, no_transactions_error
 
 
 @mcp.tool(structured_output=False)
@@ -23,7 +23,9 @@ async def monzo_spending(
     Auto-syncs if the cache is stale (last sync before today).
 
     Every result carries `account_type`, echoing the filter applied and null
-    when unfiltered, so a zero total says which account it measured.
+    when unfiltered, so a zero total says which account it measured. `last_sync`
+    says when the cache was last synced and how that ended. A `warning` means
+    transactions may be missing, and says why: pass it on with the answer.
 
     Args:
         month: Month in YYYY-MM format (default: current month)
@@ -43,6 +45,7 @@ async def monzo_spending(
                 return format_response(no_transactions_error(db))
 
             target_month = month or date.today().strftime("%Y-%m")
+            status = cache_status(db, account_type, f"{target_month}-01")
 
             conditions = ["amount < 0", "created LIKE ?"]
             params = [f"{target_month}%"]
@@ -71,6 +74,7 @@ async def monzo_spending(
                             "account_type": account_type,
                             "transactions": [],
                             "total": 0,
+                            **status,
                         }
                     )
 
@@ -97,6 +101,7 @@ async def monzo_spending(
                         "transactions": transactions,
                         "count": len(transactions),
                         "total": round(total, 2),
+                        **status,
                     }
                 )
 
@@ -114,6 +119,7 @@ async def monzo_spending(
                         "account_type": account_type,
                         "categories": [],
                         "grand_total": 0,
+                        **status,
                     }
                 )
 
@@ -153,6 +159,7 @@ async def monzo_spending(
                 "categories": categories,
                 "grand_total": round(grand_total, 2),
                 "top_merchants": top_merchants,
+                **status,
             }
 
             if not month:
