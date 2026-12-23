@@ -1,9 +1,14 @@
 """Tests for database helpers and schema."""
 
+import os
 import sqlite3
+import tempfile
 import unittest
+from pathlib import Path
+from unittest.mock import patch
 
-from monzo_mcp.db import SCHEMA, log_sync, migrate, save_balance
+from monzo_mcp import db as db_module
+from monzo_mcp.db import SCHEMA, get_db, log_sync, migrate, save_balance
 
 
 def make_test_db():
@@ -87,6 +92,46 @@ class TestMigrate(unittest.TestCase):
     def test_fresh_schema_already_has_counterparty_columns(self):
         db = make_test_db()
         self.assertTrue(_COUNTERPARTY_COLUMNS <= _columns(db))
+
+
+@unittest.skipIf(os.name == "nt", "Windows has no POSIX file modes")
+class TestTheCacheFileIsOwnerOnly(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.path = Path(tmp.name) / "monzo.db"
+        self.addCleanup(os.umask, os.umask(0o022))
+        for name, value in (("DB_PATH", self.path), ("_schema_initialized", False)):
+            patcher = patch.object(db_module, name, value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def _mode(self):
+        return oct(self.path.stat().st_mode & 0o777)
+
+    def test_a_new_file_is_owner_only_before_sqlite_opens_it(self):
+        modes = []
+        connect = sqlite3.connect
+
+        def recording_connect(path):
+            modes.append(self._mode() if self.path.exists() else "absent")
+            return connect(path)
+
+        with patch.object(db_module.sqlite3, "connect", recording_connect):
+            get_db().close()
+        self.assertEqual(modes, ["0o600"])
+        self.assertEqual(self._mode(), "0o600")
+
+    def test_an_existing_file_keeps_its_mode_and_its_rows(self):
+        old = sqlite3.connect(self.path)
+        old.executescript(SCHEMA)
+        log_sync(old, "ok", 1)
+        old.close()
+        self.path.chmod(0o640)
+        db = get_db()
+        self.addCleanup(db.close)
+        self.assertEqual(self._mode(), "0o640")
+        self.assertEqual(db.execute("SELECT COUNT(*) FROM sync_log").fetchone()[0], 1)
 
 
 class TestSaveBalance(unittest.TestCase):

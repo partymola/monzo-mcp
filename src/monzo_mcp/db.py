@@ -1,5 +1,6 @@
 """SQLite database for Monzo transaction cache and balance history."""
 
+import os
 import sqlite3
 from datetime import datetime, timezone
 
@@ -74,6 +75,10 @@ def migrate(db: sqlite3.Connection) -> None:
 def get_db() -> sqlite3.Connection:
     """Open monzo.db, ensure schema exists on first call, return connection."""
     global _schema_initialized
+    try:
+        os.close(os.open(DB_PATH, os.O_CREAT | os.O_EXCL, 0o600))
+    except FileExistsError:
+        pass
     db = sqlite3.connect(str(DB_PATH))
     db.row_factory = sqlite3.Row
     if not _schema_initialized:

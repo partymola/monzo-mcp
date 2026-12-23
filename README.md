@@ -161,6 +161,7 @@ Older cached transactions gain fields added in newer versions (e.g. counterparty
 - **Zero write tools** - cannot send money, move funds between pots, or modify transactions
 - **Monzo API itself** cannot send money to external accounts
 - Tokens stored as JSON files in the `config/` directory (gitignored)
+- On Linux and macOS a new transaction cache is readable only by you. One created by an earlier version keeps the permissions it has. To tighten it, run `chmod 600 monzo.db` in the package folder, or on the path in `MONZO_MCP_DB_PATH`
 - All API calls are GET requests with Bearer token auth
 
 ## Troubleshooting
