@@ -24,7 +24,7 @@ classifiers = [
 # reached installs unannounced and broke them. Bump deliberately, never by
 # widening a spec.
 dependencies = [
-    "mcp==2.3.0",
+    "mcp==2.4.1",
 ]
 
 [project.optional-dependencies]
