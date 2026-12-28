@@ -108,7 +108,7 @@ class TestListPots(unittest.TestCase):
         )
         with self.assertRaises(Exception) as caught:
             asyncio.run(mcp.call_tool("monzo_list_pots", {"account_type": "savings"}))
-        self.assertIn("savings", str(caught.exception))
+        self.assertIn("'personal' or 'joint'", str(caught.exception))
 
 
 class TestOtherAccountTypes(unittest.TestCase):

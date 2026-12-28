@@ -88,6 +88,15 @@ BAD_VALUES = {
     "limit": ["0", "-1"],
 }
 
+# What a refusal of each argument has to say for the caller to retry.
+EXPECTED_FORM = {
+    "account_type": "'personal' or 'joint'",
+    "month": "YYYY-MM",
+    "since": "2026-01-01",
+    "before": "2026-01-01",
+    "limit": "greater than or equal to 1",
+}
+
 # `monzo_sync` sends `since` to the Monzo API rather than comparing it against
 # a stored string, and `_coerce_since` normalises it to RFC3339 on the way. So
 # the forms that sort wrongly are correct there, and only an unparseable value
@@ -211,10 +220,8 @@ def constrained_arguments():
 def arguments_for(tool_name, arg, value):
     """The bad argument, plus whatever else that tool requires.
 
-    Raises rather than omitting an unknown required field: pydantic answers a
-    missing one with a message quoting the whole submitted dict, which reads
-    as a refusal of the argument under test. Measured - a new tool with a
-    required argument otherwise passed both structural tests unvalidated.
+    Raises rather than omitting an unknown required field: a missing one
+    refuses the call before the tool body can judge the argument under test.
     """
     args = {arg: value}
     for name in _TOOLS[tool_name].input_schema.get("required", []):
@@ -249,15 +256,12 @@ class TestAnInvalidArgumentIsRefused(unittest.TestCase):
                     f"{tool_name} accepted {arg}={value!r} and answered as though it were valid",
                 )
 
-    def test_a_refusal_names_the_offending_value_or_the_expected_form(self):
+    def test_a_refusal_names_the_expected_form(self):
         """A refusal the model cannot act on is barely better than a silent zero."""
         for tool_name, arg, value in constrained_arguments():
             with self.subTest(tool=tool_name, argument=arg, value=value):
                 said = refusal(tool_name, arguments_for(tool_name, arg, value), arg, value) or ""
-                self.assertTrue(
-                    value in said or "personal" in said or "YYYY" in said or "2026-01-01" in said,
-                    f"{tool_name} refused {arg} without saying what was wrong: {said!r}",
-                )
+                self.assertIn(EXPECTED_FORM[arg], said)
 
 
 class TestTheSchemaAdvertisesTheAccountTypes(unittest.TestCase):
